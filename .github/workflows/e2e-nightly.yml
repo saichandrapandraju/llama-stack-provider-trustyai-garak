@@ -88,24 +88,24 @@ jobs:
             evalhub_from_source: false
             garak_ref: automated-red-teaming
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
 
-      - uses: actions/setup-python@v6
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
 
       - name: Check out eval-hub
         if: matrix.evalhub_from_source
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           repository: eval-hub/eval-hub
           ref: ${{ inputs.evalhub_ref || 'main' }}
           path: eval-hub
           persist-credentials: false
 
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@v7
         if: matrix.evalhub_from_source
         with:
           go-version-file: eval-hub/go.mod
@@ -144,7 +144,7 @@ jobs:
 
       - name: Upload logs
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: e2e-canary-${{ matrix.name }}-logs
           path: e2e-artifacts
@@ -163,7 +163,7 @@ jobs:
     # bounds a hung run (the tests also cancel a job that outlives E2E_SWEEP_TIMEOUT, 6 h).
     timeout-minutes: 360
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
 
@@ -171,7 +171,7 @@ jobs:
       # night; this restores the newest one for the current lock, else any older one.
       - name: Restore detector models and garak data
         id: cache
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v6
         with:
           path: .ci-cache
           key: garak-e2e-${{ hashFiles('requirements.txt') }}-${{ github.run_id }}
@@ -193,14 +193,14 @@ jobs:
       # Full profiles download every detector model, so this run refreshes the shared cache.
       - name: Save detector models and garak data
         if: ${{ !cancelled() }}
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@v6
         with:
           path: .ci-cache
           key: garak-e2e-${{ hashFiles('requirements.txt') }}-${{ github.run_id }}
 
       - name: Upload logs
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: e2e-sweep-logs
           path: e2e-artifacts
@@ -223,7 +223,7 @@ jobs:
       contents: read
       issues: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           sparse-checkout: .github/actions
 
