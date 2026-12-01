@@ -23,6 +23,15 @@ _SCAN_LOG_ISSUE_PATTERN = re.compile(
     r"^\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2},\d+\s+(ERROR|WARNING)\s+(.+)$",
 )
 
+# Caps for garak output copied into failure messages (stderr, scan.log lines).
+MAX_STDERR_CHARS = 500
+MAX_LOG_ERRORS_IN_MESSAGE = 10
+MAX_LOG_LINE_CHARS = 500
+
+
+def _shorten(text: str, limit: int) -> str:
+    return text if len(text) <= limit else text[:limit] + "…"
+
 
 @dataclass
 class GarakScanResult:
@@ -41,6 +50,21 @@ class GarakScanResult:
     def success(self) -> bool:
         """Check if the scan completed successfully."""
         return self.returncode == 0 and not self.timed_out and self.incomplete_reason is None
+
+    def log_errors_excerpt(self) -> str:
+        """The scan.log ERROR/WARNING lines to append to a failure message, capped.
+
+        A target that errors on every request logs one line per request, so the full
+        list can run to thousands of lines; error messages (e.g. EvalHub's job error)
+        get the first few, each shortened, plus a count of the rest.
+        """
+        if not self.log_errors:
+            return ""
+        shown = [_shorten(line, MAX_LOG_LINE_CHARS) for line in self.log_errors[:MAX_LOG_ERRORS_IN_MESSAGE]]
+        header = "scan.log errors"
+        if len(self.log_errors) > len(shown):
+            header += f" (first {len(shown)} of {len(self.log_errors)}; the rest are in scan.log)"
+        return f"\n{header}:\n" + "\n".join(shown)
 
     @property
     def report_jsonl(self) -> Path:
@@ -125,7 +149,7 @@ def _incomplete_scan_reason(report_jsonl: Path) -> str | None:
     if answered == 0:
         return (
             f"the target returned no output for any of the {attempts} attempt record(s); "
-            "every request to the model failed (see scan.log for the HTTP errors)"
+            "every request to the model failed"
         )
     return None
 

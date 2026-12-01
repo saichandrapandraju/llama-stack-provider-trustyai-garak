@@ -52,7 +52,7 @@ from ..core.config_resolution import (
     resolve_scan_profile,
     resolve_timeout_seconds,
 )
-from ..core.garak_runner import convert_to_avid_report, GarakScanResult, run_garak_scan
+from ..core.garak_runner import MAX_STDERR_CHARS, convert_to_avid_report, GarakScanResult, run_garak_scan
 from ..garak_command_config import GarakCommandConfig
 from ..result_utils import (
     combine_parsed_results,
@@ -179,13 +179,15 @@ class GarakAdapter(FrameworkAdapter):
                 )
 
             if not result.success:
-                error_msg = f"Garak scan failed: {result.stderr}" if result.stderr else "Unknown error"
                 if result.timed_out:
                     error_msg = f"Scan timed out after {timeout} seconds"
                 elif result.incomplete_reason:
                     error_msg = f"Garak scan incomplete: {result.incomplete_reason}"
-                if result.log_errors:
-                    error_msg += "\nscan.log errors:\n" + "\n".join(result.log_errors)
+                elif result.stderr:
+                    error_msg = f"Garak scan failed: {result.stderr[:MAX_STDERR_CHARS]}"
+                else:
+                    error_msg = "Unknown error"
+                error_msg += result.log_errors_excerpt()
 
                 callbacks.report_status(
                     JobStatusUpdate(

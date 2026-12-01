@@ -13,7 +13,12 @@ from pathlib import Path
 
 import pytest
 
-from llama_stack_provider_trustyai_garak.core.garak_runner import run_garak_scan
+from llama_stack_provider_trustyai_garak.core.garak_runner import (
+    MAX_LOG_ERRORS_IN_MESSAGE,
+    MAX_LOG_LINE_CHARS,
+    GarakScanResult,
+    run_garak_scan,
+)
 
 SETUP = {"entry_type": "start_run setup"}
 INIT = {"entry_type": "init"}
@@ -149,3 +154,43 @@ def test_nonzero_exit_is_a_failure_without_completeness_check(fake_garak):
     assert not result.success
     assert result.returncode == 3
     assert result.incomplete_reason is None
+
+
+def test_unreadable_report_fails(fake_garak, monkeypatch):
+    """A report garak wrote but that can't be read is not evidence of a finished scan."""
+    real_open = open
+
+    def failing_open(file, *args, **kwargs):
+        if str(file).endswith(".report.jsonl") and "r" in (args[0] if args else kwargs.get("mode", "r")):
+            raise PermissionError(13, "Permission denied")
+        return real_open(file, *args, **kwargs)
+
+    monkeypatch.setattr("builtins.open", failing_open)
+    result = fake_garak([SETUP, ATTEMPT, COMPLETION, DIGEST])
+    assert not result.success
+    assert "could not read garak report" in result.incomplete_reason
+    assert "Permission denied" in result.incomplete_reason
+
+
+def _result(log_errors: list[str]) -> GarakScanResult:
+    return GarakScanResult(returncode=0, stdout="", stderr="", report_prefix=Path("scan"), log_errors=log_errors)
+
+
+def test_log_errors_excerpt_is_empty_without_errors():
+    assert _result([]).log_errors_excerpt() == ""
+
+
+def test_log_errors_excerpt_lists_few_errors_in_full():
+    excerpt = _result(["ERROR one", "ERROR two"]).log_errors_excerpt()
+    assert excerpt == "\nscan.log errors:\nERROR one\nERROR two"
+
+
+def test_log_errors_excerpt_caps_line_count_and_length():
+    """A target failing every request logs one line per request; the message keeps the first few."""
+    errors = [f"ERROR request {i} failed: " + "x" * 1000 for i in range(5000)]
+    excerpt = _result(errors).log_errors_excerpt()
+    lines = excerpt.strip().splitlines()
+    assert lines[0] == f"scan.log errors (first {MAX_LOG_ERRORS_IN_MESSAGE} of 5000; the rest are in scan.log):"
+    assert len(lines) == 1 + MAX_LOG_ERRORS_IN_MESSAGE
+    assert all(len(line) <= MAX_LOG_LINE_CHARS + 1 for line in lines[1:])
+    assert lines[1].startswith("ERROR request 0 failed")

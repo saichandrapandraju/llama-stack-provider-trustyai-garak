@@ -19,7 +19,7 @@ import pandas as pd
 from ..constants import DEFAULT_SDG_FLOW_ID
 from ..errors import GarakError, GarakValidationError
 
-from .garak_runner import GarakScanResult
+from .garak_runner import MAX_STDERR_CHARS, GarakScanResult
 
 logger = logging.getLogger(__name__)
 
@@ -656,13 +656,16 @@ def setup_and_run_garak(
         except Exception as exc:
             logger.warning("AVID conversion failed: %s", exc)
     else:
-        error_msg = (
-            f"Garak scan failed (rc={result.returncode}, "
-            f"timed_out={result.timed_out}): "
-            f"{result.incomplete_reason or (result.stderr[:500] if result.stderr else 'no stderr')}"
-        )
-        if result.log_errors:
-            error_msg += "\nscan.log errors:\n" + "\n".join(result.log_errors)
+        if result.incomplete_reason:
+            # garak exited 0, so "failed (rc=0)" would read like a crash.
+            error_msg = f"Garak scan incomplete: {result.incomplete_reason}"
+        else:
+            error_msg = (
+                f"Garak scan failed (rc={result.returncode}, "
+                f"timed_out={result.timed_out}): "
+                f"{result.stderr[:MAX_STDERR_CHARS] if result.stderr else 'no stderr'}"
+            )
+        error_msg += result.log_errors_excerpt()
         logger.error(error_msg)
         raise GarakError(error_msg)
 
