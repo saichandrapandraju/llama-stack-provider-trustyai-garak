@@ -104,13 +104,13 @@ jobs:
       OPERATOR_REPO: ${{ github.workspace }}/trustyai-service-operator
     steps:
       - name: Check out the provider
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           path: provider
           persist-credentials: false
 
       - name: Check out k8s-tests
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           repository: trustyai-explainability/k8s-tests
           ref: ${{ env.K8S_TESTS_REF }}
@@ -118,7 +118,7 @@ jobs:
           persist-credentials: false
 
       - name: Check out the operator
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           repository: trustyai-explainability/trustyai-service-operator
           ref: ${{ matrix.ref }}
@@ -141,7 +141,7 @@ jobs:
           sudo install -m 0755 /tmp/kind /tmp/kubectl /usr/local/bin/
 
       - name: Install uv
-        uses: astral-sh/setup-uv@v6
+        uses: astral-sh/setup-uv@v7
         with:
           enable-cache: true
           cache-dependency-glob: k8s-tests/uv.lock
@@ -195,7 +195,7 @@ jobs:
 
       - name: Upload the report
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: e2e-kind-${{ github.event.pull_request.number || github.run_id }}-${{ matrix.name }}
           path: k8s-tests/reports/
@@ -235,7 +235,7 @@ jobs:
       contents: read
       issues: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           sparse-checkout: .github/actions
           persist-credentials: false

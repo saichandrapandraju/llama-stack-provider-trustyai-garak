@@ -85,7 +85,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ inputs.ref || '' }}
           persist-credentials: false
@@ -94,7 +94,7 @@ jobs:
       # night; this restores the newest one for the current lock, else any older one.
       - name: Restore detector models and garak data
         id: cache
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v6
         with:
           path: .ci-cache
           key: garak-e2e-${{ hashFiles('requirements.txt') }}-${{ github.run_id }}
@@ -118,14 +118,14 @@ jobs:
 
       - name: Save detector models and garak data (only if nothing was restored)
         if: ${{ !cancelled() && steps.cache.outputs.cache-matched-key == '' }}
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@v6
         with:
           path: .ci-cache
           key: garak-e2e-${{ hashFiles('requirements.txt') }}-${{ github.run_id }}
 
       - name: Upload logs
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: e2e-image-logs
           path: e2e-artifacts
