@@ -810,6 +810,25 @@ class TestSetupAndRunGarak:
         with pytest.raises(GarakError, match="Garak scan failed"):
             setup_and_run_garak(config, None, scan_dir, 300)
 
+    @patch("llama_stack_provider_trustyai_garak.core.garak_runner.run_garak_scan")
+    def test_incomplete_scan_is_not_reported_as_a_crash(self, mock_scan):
+        """garak exited 0 but did not finish: the message names the reason, not 'failed (rc=0)'."""
+        from llama_stack_provider_trustyai_garak.core.garak_runner import GarakScanResult
+
+        scan_dir = Path(tempfile.mkdtemp())
+        mock_scan.return_value = GarakScanResult(
+            returncode=0,
+            stdout="",
+            stderr="",
+            report_prefix=scan_dir / "scan",
+            incomplete_reason="every request to the model failed",
+        )
+
+        config = json.dumps({"plugins": {"probes": []}, "reporting": {}})
+        with pytest.raises(GarakError) as exc_info:
+            setup_and_run_garak(config, None, scan_dir, 300)
+        assert str(exc_info.value) == "Garak scan incomplete: every request to the model failed"
+
     @patch("llama_stack_provider_trustyai_garak.core.garak_runner.convert_to_avid_report")
     @patch("llama_stack_provider_trustyai_garak.core.garak_runner.run_garak_scan")
     def test_with_prompts_csv(self, mock_scan, mock_avid):
