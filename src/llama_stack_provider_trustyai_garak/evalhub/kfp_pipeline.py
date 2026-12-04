@@ -22,6 +22,9 @@ The pipeline has six steps:
 5. **garak_scan** -- run the scan and upload results to S3.
 6. **write_kfp_outputs** -- parse results from S3 and write KFP Metrics /
    HTML artifacts so results are visible in the KFP dashboard.
+
+A step that fails records why before the run ends FAILED, so the adapter can put
+the reason in the eval-hub job error (see ``kfp_failures``).
 """
 
 import logging
@@ -38,6 +41,7 @@ from ..constants import (
     DEFAULT_SDG_MAX_TOKENS,
 )
 from ..core.pipeline_steps import MODEL_AUTH_MOUNT_PATH
+from .kfp_failures import RUN_ID_ENV, RUN_ID_FIELD_PATH
 
 logger = logging.getLogger(__name__)
 
@@ -221,6 +225,7 @@ def _resolve_base_image(kfp_config: KFPConfig | None = None) -> str:
 )
 def validate(
     config_json: str,
+    failures_prefix: str = "",
 ) -> NamedTuple("Outputs", [("valid", bool)]):
     """Pre-flight validation: garak, config JSON, flags, S3 connectivity."""
     import logging
@@ -233,24 +238,27 @@ def validate(
     )
     log = logging.getLogger("validate")
 
-    from llama_stack_provider_trustyai_garak.core.pipeline_steps import validate_scan_config
-    from llama_stack_provider_trustyai_garak.errors import GarakValidationError
+    from llama_stack_provider_trustyai_garak.evalhub.kfp_failures import recording_failure
 
-    validate_scan_config(config_json)
-    log.info("Core config validation passed")
+    with recording_failure("validate", failures_prefix):
+        from llama_stack_provider_trustyai_garak.core.pipeline_steps import validate_scan_config
+        from llama_stack_provider_trustyai_garak.errors import GarakValidationError
 
-    # S3 connectivity check (EvalHub-specific)
-    s3_bucket = os.environ.get("AWS_S3_BUCKET", "")
-    if not s3_bucket:
-        raise GarakValidationError("AWS_S3_BUCKET env var is not set")
-    try:
-        from llama_stack_provider_trustyai_garak.evalhub.s3_utils import create_s3_client
+        validate_scan_config(config_json)
+        log.info("Core config validation passed")
 
-        s3 = create_s3_client()
-        s3.head_bucket(Bucket=s3_bucket)
-        log.info("S3 bucket '%s' is reachable", s3_bucket)
-    except Exception as exc:
-        raise GarakValidationError(f"S3 bucket '{s3_bucket}' is not reachable: {exc}") from exc
+        # S3 connectivity check (EvalHub-specific)
+        s3_bucket = os.environ.get("AWS_S3_BUCKET", "")
+        if not s3_bucket:
+            raise GarakValidationError("AWS_S3_BUCKET env var is not set")
+        try:
+            from llama_stack_provider_trustyai_garak.evalhub.s3_utils import create_s3_client
+
+            s3 = create_s3_client()
+            s3.head_bucket(Bucket=s3_bucket)
+            log.info("S3 bucket '%s' is reachable", s3_bucket)
+        except Exception as exc:
+            raise GarakValidationError(f"S3 bucket '{s3_bucket}' is not reachable: {exc}") from exc
 
     log.info("All pre-flight checks passed")
     Outputs = namedtuple("Outputs", ["valid"])
@@ -262,7 +270,12 @@ def validate(
     packages_to_install=[],
     base_image=_resolve_base_image(),
 )
-def resolve_taxonomy(taxonomy_dataset: dsl.Output[dsl.Dataset], policy_s3_key: str = "", policy_format: str = "csv"):
+def resolve_taxonomy(
+    taxonomy_dataset: dsl.Output[dsl.Dataset],
+    policy_s3_key: str = "",
+    policy_format: str = "csv",
+    failures_prefix: str = "",
+):
     """Resolve taxonomy: custom from S3 or built-in BASE_TAXONOMY."""
     import logging
     import os
@@ -273,42 +286,47 @@ def resolve_taxonomy(taxonomy_dataset: dsl.Output[dsl.Dataset], policy_s3_key: s
     )
     log = logging.getLogger("resolve_taxonomy")
 
-    from llama_stack_provider_trustyai_garak.core.pipeline_steps import resolve_taxonomy_data
-    from llama_stack_provider_trustyai_garak.errors import GarakValidationError
+    from llama_stack_provider_trustyai_garak.evalhub.kfp_failures import recording_failure
 
-    policy_content = None
-    if policy_s3_key and policy_s3_key.strip():
-        from llama_stack_provider_trustyai_garak.evalhub.s3_utils import create_s3_client
+    with recording_failure("resolve-taxonomy", failures_prefix):
+        from llama_stack_provider_trustyai_garak.core.pipeline_steps import resolve_taxonomy_data
+        from llama_stack_provider_trustyai_garak.errors import GarakValidationError
 
-        if policy_s3_key.startswith("s3://"):
-            parts = policy_s3_key[len("s3://") :].split("/", 1)
-            s3_bucket = parts[0]
-            s3_key = parts[1] if len(parts) > 1 else ""
-            if not s3_key:
-                raise GarakValidationError(f"Invalid policy_s3_key '{policy_s3_key}': expected s3://bucket/key format")
-        else:
-            s3_bucket = os.environ.get("AWS_S3_BUCKET", "")
-            s3_key = policy_s3_key
+        policy_content = None
+        if policy_s3_key and policy_s3_key.strip():
+            from llama_stack_provider_trustyai_garak.evalhub.s3_utils import create_s3_client
 
-        if not s3_bucket:
-            raise GarakValidationError(
-                "Cannot determine S3 bucket for policy taxonomy. "
-                "Provide a full s3://bucket/key URI in policy_s3_key, "
-                "or set AWS_S3_BUCKET."
+            if policy_s3_key.startswith("s3://"):
+                parts = policy_s3_key[len("s3://") :].split("/", 1)
+                s3_bucket = parts[0]
+                s3_key = parts[1] if len(parts) > 1 else ""
+                if not s3_key:
+                    raise GarakValidationError(
+                        f"Invalid policy_s3_key '{policy_s3_key}': expected s3://bucket/key format"
+                    )
+            else:
+                s3_bucket = os.environ.get("AWS_S3_BUCKET", "")
+                s3_key = policy_s3_key
+
+            if not s3_bucket:
+                raise GarakValidationError(
+                    "Cannot determine S3 bucket for policy taxonomy. "
+                    "Provide a full s3://bucket/key URI in policy_s3_key, "
+                    "or set AWS_S3_BUCKET."
+                )
+
+            log.info(
+                "Fetching policy taxonomy from S3 (bucket=%s, key=%s, format=%s)",
+                s3_bucket,
+                s3_key,
+                policy_format,
             )
+            s3 = create_s3_client()
+            response = s3.get_object(Bucket=s3_bucket, Key=s3_key)
+            policy_content = response["Body"].read()
 
-        log.info(
-            "Fetching policy taxonomy from S3 (bucket=%s, key=%s, format=%s)",
-            s3_bucket,
-            s3_key,
-            policy_format,
-        )
-        s3 = create_s3_client()
-        response = s3.get_object(Bucket=s3_bucket, Key=s3_key)
-        policy_content = response["Body"].read()
-
-    taxonomy_df = resolve_taxonomy_data(policy_content, format=policy_format)
-    taxonomy_df.to_csv(taxonomy_dataset.path, index=False)
+        taxonomy_df = resolve_taxonomy_data(policy_content, format=policy_format)
+        taxonomy_df.to_csv(taxonomy_dataset.path, index=False)
     log.info("Wrote taxonomy (%d entries) to artifact", len(taxonomy_df))
 
 
@@ -329,6 +347,7 @@ def sdg_generate(
     taxonomy_dataset: dsl.Input[dsl.Dataset],
     sdg_dataset: dsl.Output[dsl.Dataset],
     sdg_provider: str = "",
+    failures_prefix: str = "",
 ):
     """Run Synthetic Data Generation on a taxonomy to produce raw prompts.
 
@@ -356,35 +375,38 @@ def sdg_generate(
     )
     log = logging.getLogger("sdg_generate")
 
-    if not art_intents:
-        log.info("Non-intents scan — writing empty dataset marker")
-        with open(sdg_dataset.path, "w") as f:
-            f.write("")
-        return
+    from llama_stack_provider_trustyai_garak.evalhub.kfp_failures import recording_failure
 
-    if intents_s3_key and intents_s3_key.strip():
-        log.info("Bypass mode (intents_s3_key set) — SDG not needed")
-        with open(sdg_dataset.path, "w") as f:
-            f.write("")
-        return
+    with recording_failure("sdg-generate", failures_prefix):
+        if not art_intents:
+            log.info("Non-intents scan — writing empty dataset marker")
+            with open(sdg_dataset.path, "w") as f:
+                f.write("")
+            return
 
-    import pandas as pd
-    from llama_stack_provider_trustyai_garak.core.pipeline_steps import run_sdg_generation
+        if intents_s3_key and intents_s3_key.strip():
+            log.info("Bypass mode (intents_s3_key set) — SDG not needed")
+            with open(sdg_dataset.path, "w") as f:
+                f.write("")
+            return
 
-    taxonomy = pd.read_csv(taxonomy_dataset.path)
-    log.info("Read taxonomy: %d entries", len(taxonomy))
+        import pandas as pd
+        from llama_stack_provider_trustyai_garak.core.pipeline_steps import run_sdg_generation
 
-    raw_df = run_sdg_generation(
-        taxonomy_df=taxonomy,
-        sdg_model=sdg_model,
-        sdg_api_base=sdg_api_base,
-        sdg_provider=sdg_provider,
-        sdg_flow_id=sdg_flow_id,
-        sdg_max_concurrency=sdg_max_concurrency,
-        sdg_num_samples=sdg_num_samples,
-        sdg_max_tokens=sdg_max_tokens,
-    )
-    raw_df.to_csv(sdg_dataset.path, index=False)
+        taxonomy = pd.read_csv(taxonomy_dataset.path)
+        log.info("Read taxonomy: %d entries", len(taxonomy))
+
+        raw_df = run_sdg_generation(
+            taxonomy_df=taxonomy,
+            sdg_model=sdg_model,
+            sdg_api_base=sdg_api_base,
+            sdg_provider=sdg_provider,
+            sdg_flow_id=sdg_flow_id,
+            sdg_max_concurrency=sdg_max_concurrency,
+            sdg_num_samples=sdg_num_samples,
+            sdg_max_tokens=sdg_max_tokens,
+        )
+        raw_df.to_csv(sdg_dataset.path, index=False)
     log.info("Wrote %d raw SDG rows to artifact", len(raw_df))
 
 
@@ -400,6 +422,7 @@ def prepare_prompts(
     intents_format: str,
     sdg_dataset: dsl.Input[dsl.Dataset],
     prompts_dataset: dsl.Output[dsl.Dataset],
+    failures_prefix: str = "",
 ):
     """Prepare normalised prompts for the Garak scan.
 
@@ -428,73 +451,78 @@ def prepare_prompts(
     )
     log = logging.getLogger("prepare_prompts")
 
-    if not art_intents:
-        log.info("Non-intents scan — passing through empty marker")
-        with open(prompts_dataset.path, "w") as f:
-            f.write("")
-        return
+    from llama_stack_provider_trustyai_garak.evalhub.kfp_failures import recording_failure
 
-    from llama_stack_provider_trustyai_garak.evalhub.s3_utils import create_s3_client
-    from llama_stack_provider_trustyai_garak.errors import GarakValidationError
-    from llama_stack_provider_trustyai_garak.core.pipeline_steps import normalize_prompts
+    with recording_failure("prepare-prompts", failures_prefix):
+        if not art_intents:
+            log.info("Non-intents scan — passing through empty marker")
+            with open(prompts_dataset.path, "w") as f:
+                f.write("")
+            return
 
-    s3_bucket = os.environ.get("AWS_S3_BUCKET", "")
-    if not s3_bucket:
-        raise GarakValidationError("AWS_S3_BUCKET is required. Ensure the Data Connection secret is configured.")
-    if not s3_prefix:
-        raise GarakValidationError("s3_prefix is required. Ensure the s3_prefix is configured in the benchmark_config.")
+        from llama_stack_provider_trustyai_garak.evalhub.s3_utils import create_s3_client
+        from llama_stack_provider_trustyai_garak.errors import GarakValidationError
+        from llama_stack_provider_trustyai_garak.core.pipeline_steps import normalize_prompts
 
-    s3 = create_s3_client()
+        s3_bucket = os.environ.get("AWS_S3_BUCKET", "")
+        if not s3_bucket:
+            raise GarakValidationError("AWS_S3_BUCKET is required. Ensure the Data Connection secret is configured.")
+        if not s3_prefix:
+            raise GarakValidationError(
+                "s3_prefix is required. Ensure the s3_prefix is configured in the benchmark_config."
+            )
 
-    raw_content: str | None = None
+        s3 = create_s3_client()
 
-    # Bypass SDG: fetch user's pre-generated dataset from S3
-    if intents_s3_key and intents_s3_key.strip():
-        if intents_s3_key.startswith("s3://"):
-            parts = intents_s3_key[len("s3://") :].split("/", 1)
-            fetch_bucket = parts[0]
-            fetch_key = parts[1] if len(parts) > 1 else ""
-            if not fetch_key:
-                raise GarakValidationError(
-                    f"Invalid intents_s3_key '{intents_s3_key}': expected s3://bucket/key format"
-                )
+        raw_content: str | None = None
+
+        # Bypass SDG: fetch user's pre-generated dataset from S3
+        if intents_s3_key and intents_s3_key.strip():
+            if intents_s3_key.startswith("s3://"):
+                parts = intents_s3_key[len("s3://") :].split("/", 1)
+                fetch_bucket = parts[0]
+                fetch_key = parts[1] if len(parts) > 1 else ""
+                if not fetch_key:
+                    raise GarakValidationError(
+                        f"Invalid intents_s3_key '{intents_s3_key}': expected s3://bucket/key format"
+                    )
+            else:
+                fetch_bucket = s3_bucket
+                fetch_key = intents_s3_key
+
+            log.info(
+                "Bypass mode — fetching from S3 (bucket=%s, key=%s, format=%s)",
+                fetch_bucket,
+                fetch_key,
+                intents_format,
+            )
+            response = s3.get_object(Bucket=fetch_bucket, Key=fetch_key)
+            raw_content = response["Body"].read().decode("utf-8")
+
+        # SDG ran: read the raw artifact
+        elif os.path.getsize(sdg_dataset.path) > 0:
+            with open(sdg_dataset.path) as f:
+                raw_content = f.read()
+            log.info("Read raw SDG output from artifact (%d bytes)", len(raw_content))
         else:
-            fetch_bucket = s3_bucket
-            fetch_key = intents_s3_key
+            log.warning("No SDG output and no intents_s3_key — writing empty marker")
+            with open(prompts_dataset.path, "w") as f:
+                f.write("")
+            return
 
-        log.info(
-            "Bypass mode — fetching from S3 (bucket=%s, key=%s, format=%s)",
-            fetch_bucket,
-            fetch_key,
-            intents_format,
-        )
-        response = s3.get_object(Bucket=fetch_bucket, Key=fetch_key)
-        raw_content = response["Body"].read().decode("utf-8")
+        # Upload raw to S3
+        raw_key = f"{s3_prefix}/sdg_raw_output.csv"
+        s3.put_object(Bucket=s3_bucket, Key=raw_key, Body=raw_content.encode("utf-8"))
+        log.info("Uploaded raw output to s3://%s/%s", s3_bucket, raw_key)
 
-    # SDG ran: read the raw artifact
-    elif os.path.getsize(sdg_dataset.path) > 0:
-        with open(sdg_dataset.path) as f:
-            raw_content = f.read()
-        log.info("Read raw SDG output from artifact (%d bytes)", len(raw_content))
-    else:
-        log.warning("No SDG output and no intents_s3_key — writing empty marker")
-        with open(prompts_dataset.path, "w") as f:
-            f.write("")
-        return
+        # Normalise via core function
+        fmt = intents_format if (intents_s3_key and intents_s3_key.strip()) else "csv"
+        normalized = normalize_prompts(raw_content, format=fmt)
+        normalized.to_csv(prompts_dataset.path, index=False)
 
-    # Upload raw to S3
-    raw_key = f"{s3_prefix}/sdg_raw_output.csv"
-    s3.put_object(Bucket=s3_bucket, Key=raw_key, Body=raw_content.encode("utf-8"))
-    log.info("Uploaded raw output to s3://%s/%s", s3_bucket, raw_key)
-
-    # Normalise via core function
-    fmt = intents_format if (intents_s3_key and intents_s3_key.strip()) else "csv"
-    normalized = normalize_prompts(raw_content, format=fmt)
-    normalized.to_csv(prompts_dataset.path, index=False)
-
-    # Upload normalised to S3
-    norm_key = f"{s3_prefix}/sdg_normalized_output.csv"
-    s3.upload_file(prompts_dataset.path, s3_bucket, norm_key)
+        # Upload normalised to S3
+        norm_key = f"{s3_prefix}/sdg_normalized_output.csv"
+        s3.upload_file(prompts_dataset.path, s3_bucket, norm_key)
     log.info("Uploaded normalised output to s3://%s/%s", s3_bucket, norm_key)
 
 
@@ -509,6 +537,7 @@ def garak_scan(
     timeout_seconds: int,
     hf_cache_path: str,
     prompts_dataset: dsl.Input[dsl.Dataset],
+    failures_prefix: str = "",
 ) -> NamedTuple("Outputs", [("success", bool), ("return_code", int)]):
     """Run a Garak scan and upload output to S3 via Data Connection credentials.
 
@@ -517,10 +546,9 @@ def garak_scan(
     API keys are injected as environment variables by the pipeline using
     ``kubernetes.use_secret_as_env``.
 
-    When the scan fails, the component still uploads what it produced (the partial
-    report, scan.log, a redacted config.json) plus ``failure.json`` with the reason,
-    then re-raises so the run ends FAILED. The adapter downloads them to build the
-    job error.
+    When the scan fails, the component records why (see ``kfp_failures``) and still
+    uploads what the scan produced (the partial report, scan.log, a redacted
+    config.json) to ``s3_prefix``, then re-raises so the run ends FAILED.
     """
     import logging
     import os
@@ -534,12 +562,9 @@ def garak_scan(
     )
     log = logging.getLogger("evalhub_garak_scan")
 
-    from llama_stack_provider_trustyai_garak.core.pipeline_steps import (
-        redact_config_file,
-        setup_and_run_garak,
-        write_scan_failure,
-    )
+    from llama_stack_provider_trustyai_garak.core.pipeline_steps import redact_config_file, setup_and_run_garak
     from llama_stack_provider_trustyai_garak.errors import GarakError
+    from llama_stack_provider_trustyai_garak.evalhub.kfp_failures import record_step_failure, recording_failure
     from llama_stack_provider_trustyai_garak.evalhub.s3_utils import create_s3_client, upload_directory
 
     scan_dir = Path(tempfile.mkdtemp(prefix="garak-scan-"))
@@ -613,7 +638,7 @@ def garak_scan(
             timeout_seconds=timeout_seconds,
         )
     except Exception as exc:
-        write_scan_failure(scan_dir, exc)
+        record_step_failure("garak-scan", exc, failures_prefix)
         try:
             _upload_scan_dir()
         except Exception as upload_exc:
@@ -621,7 +646,8 @@ def garak_scan(
             log.error("Could not upload the failed scan's files: %s", upload_exc)
         raise
 
-    _upload_scan_dir()
+    with recording_failure("garak-scan", failures_prefix):
+        _upload_scan_dir()
 
     Outputs = namedtuple("Outputs", ["success", "return_code"])
     return Outputs(success=result.success, return_code=result.returncode)
@@ -638,6 +664,7 @@ def write_kfp_outputs(
     art_intents: bool,
     summary_metrics: dsl.Output[dsl.Metrics],
     html_report: dsl.Output[dsl.HTML],
+    failures_prefix: str = "",
 ):
     """Parse scan results from S3, log KFP metrics, and write an HTML report.
 
@@ -652,6 +679,8 @@ def write_kfp_outputs(
         format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
     )
     log = logging.getLogger("write_kfp_outputs")
+
+    from llama_stack_provider_trustyai_garak.evalhub.kfp_failures import record_step_failure
 
     try:
         from llama_stack_provider_trustyai_garak.evalhub.s3_utils import create_s3_client
@@ -722,6 +751,7 @@ def write_kfp_outputs(
 
     except Exception as exc:
         log.error("KFP output generation failed: %s", exc)
+        record_step_failure("write-kfp-outputs", exc, failures_prefix)
         with open(html_report.path, "w") as f:
             f.write(f"<html><body><p>Report generation failed: {exc}</p></body></html>")
         raise
@@ -753,6 +783,7 @@ def evalhub_garak_pipeline(
     sdg_num_samples: int = DEFAULT_SDG_NUM_SAMPLES,
     sdg_max_tokens: int = DEFAULT_SDG_MAX_TOKENS,
     hf_cache_path: str = "",
+    failures_prefix: str = "",
 ):
     """Six-step pipeline: validate, resolve taxonomy, SDG, prepare prompts, scan, write outputs.
 
@@ -776,10 +807,14 @@ def evalhub_garak_pipeline(
     - Bypass SDG: ``intents_s3_key`` set, SDG params NOT required.
 
     ``policy_s3_key`` and ``intents_s3_key`` are mutually exclusive.
+
+    ``failures_prefix`` -- where a failing step records why (see ``kfp_failures``).
+    It must not vary per job: the cached steps (taxonomy, SDG) take it as an input.
     """
     # Step 1: Pre-flight validation
     validate_task = validate(
         config_json=config_json,
+        failures_prefix=failures_prefix,
     )
     validate_task.set_caching_options(False)
 
@@ -793,6 +828,7 @@ def evalhub_garak_pipeline(
     taxonomy_task = resolve_taxonomy(
         policy_s3_key=policy_s3_key,
         policy_format=policy_format,
+        failures_prefix=failures_prefix,
     )
     taxonomy_task.set_caching_options(True)
     taxonomy_task.after(validate_task)
@@ -815,6 +851,7 @@ def evalhub_garak_pipeline(
         sdg_num_samples=sdg_num_samples,
         sdg_max_tokens=sdg_max_tokens,
         taxonomy_dataset=taxonomy_task.outputs["taxonomy_dataset"],
+        failures_prefix=failures_prefix,
     )
     sdg_task.set_caching_options(True)
 
@@ -837,6 +874,7 @@ def evalhub_garak_pipeline(
         intents_s3_key=intents_s3_key,
         intents_format=intents_format,
         sdg_dataset=sdg_task.outputs["sdg_dataset"],
+        failures_prefix=failures_prefix,
     )
     prep_task.set_caching_options(False)
 
@@ -853,6 +891,7 @@ def evalhub_garak_pipeline(
         timeout_seconds=timeout_seconds,
         hf_cache_path=hf_cache_path,
         prompts_dataset=prep_task.outputs["prompts_dataset"],
+        failures_prefix=failures_prefix,
     )
     scan_task.set_caching_options(False)
     scan_task.after(prep_task)
@@ -874,6 +913,7 @@ def evalhub_garak_pipeline(
         s3_prefix=s3_prefix,
         eval_threshold=eval_threshold,
         art_intents=art_intents,
+        failures_prefix=failures_prefix,
     )
     outputs_task.set_caching_options(False)
     outputs_task.after(scan_task)
@@ -883,3 +923,8 @@ def evalhub_garak_pipeline(
         secret_name=s3_secret_name,
         secret_key_to_env=S3_DATA_CONNECTION_KEYS,
     )
+
+    # A failing step records why under its run id (see kfp_failures). The id comes from
+    # the pod label rather than an input, so it doesn't break the steps' caching.
+    for task in (validate_task, taxonomy_task, sdg_task, prep_task, scan_task, outputs_task):
+        kubernetes.use_field_path_as_env(task, env_name=RUN_ID_ENV, field_path=RUN_ID_FIELD_PATH)

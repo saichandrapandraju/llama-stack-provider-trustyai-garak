@@ -153,12 +153,14 @@ Use configured OCI/MLflow artifacts or KFP S3 URIs for durable access.
 
 When a scan fails, the job error says why: garak's exit code and stderr, or why a
 scan garak exited 0 on is incomplete, followed by the first `scan.log` errors. In KFP
-mode the scan component still uploads what the failed scan produced (the partial
-report, `scan.log`, a redacted `config.json`) to the run's S3 prefix, together with
-`failure.json`, which records the reason. The adapter reads it back, so the job error
-matches simple mode and names that S3 location. A failure in an earlier KFP step
-(e.g. SDG), or a scan pod killed before it can upload, still reports only the KFP run
-state.
+mode every pipeline step that fails records why in the S3 bucket, at
+`<kfp_config.s3_prefix>/kfp-runs/<KFP run id>/failure.json`, and the adapter reads it
+back: a failed scan's job error matches simple mode, and any other step's names the
+step and its error (e.g. `KFP step sdg-generate failed: ...`). The scan step also
+uploads what a failed scan produced (the partial report, `scan.log`, a redacted
+`config.json`) to the job's S3 prefix, and the job error names that location. A step
+that fails without recording why (e.g. its pod was killed) is named from the KFP
+run's details.
 
 Prompt caps do not limit the number of selected probes or guarantee a total request count.
 

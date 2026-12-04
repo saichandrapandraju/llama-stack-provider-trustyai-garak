@@ -45,9 +45,11 @@ class GarakScanResult:
     log_errors: list[str] = field(default_factory=list)
     # Set when garak exited 0 but did not finish the scan (see _incomplete_scan_reason).
     incomplete_reason: str | None = None
-    # Where the scan's files can be found when they don't come with the job's results,
+    # Where the run's files can be found when they don't come with the job's results,
     # e.g. a failed KFP run's files in S3. Added to the job error.
     artifacts_uri: str | None = None
+    # The KFP step that failed, when the failure was not garak's own (see kfp_failures).
+    failed_step: str | None = None
 
     @property
     def success(self) -> bool:
@@ -170,6 +172,20 @@ def _has_output(attempt: dict) -> bool:
         elif output is not None:
             return True
     return False
+
+
+def write_garak_config(config_file: Path, config: dict) -> None:
+    """Write garak's config.json so only its owner can read it.
+
+    The config carries the resolved model API keys. Garak warns in scan.log when a
+    config with an ``api_key`` is readable by group or others, and that warning
+    would lead every failure message built from scan.log.
+    """
+    fd = os.open(config_file, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        json.dump(config, f, indent=1)
+    # os.open's mode applies only when it creates the file.
+    os.chmod(config_file, 0o600)
 
 
 def _extract_scan_log_issues(log_file: Path) -> list[str]:

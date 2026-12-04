@@ -594,7 +594,7 @@ def setup_and_run_garak(
 
     Returns a :class:`GarakScanResult`.  Raises :class:`GarakError` on failure.
     """
-    from .garak_runner import convert_to_avid_report, run_garak_scan
+    from .garak_runner import convert_to_avid_report, run_garak_scan, write_garak_config
 
     scan_dir.mkdir(parents=True, exist_ok=True)
 
@@ -604,7 +604,7 @@ def setup_and_run_garak(
     _resolve_config_api_keys(config)
 
     config_file = scan_dir / "config.json"
-    config_file.write_text(json.dumps(config, indent=1))
+    write_garak_config(config_file, config)
 
     report_prefix = scan_dir / "scan"
     log_file = scan_dir / "scan.log"
@@ -670,66 +670,6 @@ def setup_and_run_garak(
         raise GarakScanError(error_msg, result)
 
     return result
-
-
-# A failed scan's record, written next to its files by the KFP scan component and
-# read back by the adapter, so the job error says why the scan failed.
-SCAN_FAILURE_FILE = "failure.json"
-
-
-def write_scan_failure(scan_dir: Path, exc: BaseException) -> None:
-    """Record why a scan failed in ``scan_dir/failure.json``. Never raises."""
-    record: dict[str, Any] = {"error_type": type(exc).__name__, "error": str(exc)}
-    result = getattr(exc, "result", None)
-    if isinstance(result, GarakScanResult):
-        record["scan"] = {
-            "returncode": result.returncode,
-            "timed_out": result.timed_out,
-            "incomplete_reason": result.incomplete_reason,
-            "stderr": result.stderr[:MAX_STDERR_CHARS] if result.stderr else "",
-            "log_errors": result.log_errors,
-        }
-    try:
-        (scan_dir / SCAN_FAILURE_FILE).write_text(json.dumps(record, indent=1))
-    except OSError as write_exc:
-        logger.warning("Could not write %s: %s", SCAN_FAILURE_FILE, write_exc)
-
-
-def read_scan_failure(scan_dir: Path) -> GarakScanResult | None:
-    """Rebuild the result of a failed scan from ``scan_dir/failure.json``.
-
-    Returns None when there is no readable record. A failure before garak ran (e.g.
-    a config error) has no scan details; its error becomes the result's stderr.
-    """
-    path = scan_dir / SCAN_FAILURE_FILE
-    try:
-        record = json.loads(path.read_text())
-    except (OSError, ValueError) as exc:
-        if path.exists():
-            logger.warning("Could not read %s: %s", path, exc)
-        return None
-    if not isinstance(record, dict):
-        return None
-    report_prefix = scan_dir / "scan"
-    scan = record.get("scan")
-    if isinstance(scan, dict):
-        return GarakScanResult(
-            returncode=int(scan.get("returncode", 1)),
-            stdout="",
-            stderr=str(scan.get("stderr") or ""),
-            report_prefix=report_prefix,
-            timed_out=bool(scan.get("timed_out", False)),
-            log_errors=[str(line) for line in scan.get("log_errors") or []],
-            incomplete_reason=scan.get("incomplete_reason"),
-        )
-    error = str(record.get("error") or "")
-    error_type = record.get("error_type")
-    return GarakScanResult(
-        returncode=1,
-        stdout="",
-        stderr=f"{error_type}: {error}" if error_type else error,
-        report_prefix=report_prefix,
-    )
 
 
 def redact_config_file(config_file: Path) -> None:

@@ -20,15 +20,13 @@ import yaml
 
 kfp = pytest.importorskip("kfp")
 
+from llama_stack_provider_trustyai_garak.evalhub.kfp_failures import (  # noqa: E402
+    PIPELINE_STEPS,
+    RUN_ID_ENV,
+    RUN_ID_FIELD_PATH,
+)
+
 TEST_IMAGE = "example.invalid/garak-provider:ci-compile"
-EXPECTED_COMPONENTS = {
-    "validate",
-    "resolve-taxonomy",
-    "sdg-generate",
-    "prepare-prompts",
-    "garak-scan",
-    "write-kfp-outputs",
-}
 
 _COMPILE = """
 import sys
@@ -39,7 +37,7 @@ compiler.Compiler().compile(evalhub_garak_pipeline, sys.argv[1])
 
 
 @pytest.fixture(scope="module")
-def compiled_pipeline(tmp_path_factory: pytest.TempPathFactory) -> dict:
+def compiled_documents(tmp_path_factory: pytest.TempPathFactory) -> list[dict]:
     out = tmp_path_factory.mktemp("kfp") / "pipeline.yaml"
     env = {
         **os.environ,
@@ -51,14 +49,38 @@ def compiled_pipeline(tmp_path_factory: pytest.TempPathFactory) -> dict:
         [sys.executable, "-c", _COMPILE, str(out)], env=env, capture_output=True, text=True, timeout=120
     )
     assert proc.returncode == 0, f"pipeline failed to compile:\n{proc.stderr[-4000:]}"
-    # The first document is the pipeline spec; kfp-kubernetes appends a platform spec document.
-    return next(yaml.safe_load_all(Path(out).read_text()))
+    return list(yaml.safe_load_all(Path(out).read_text()))
+
+
+@pytest.fixture(scope="module")
+def compiled_pipeline(compiled_documents: list[dict]) -> dict:
+    """The pipeline spec, the first document."""
+    return compiled_documents[0]
+
+
+@pytest.fixture(scope="module")
+def kubernetes_executors(compiled_documents: list[dict]) -> dict:
+    """Per-executor Kubernetes config, from the platform spec kfp-kubernetes appends."""
+    return compiled_documents[1]["platforms"]["kubernetes"]["deploymentSpec"]["executors"]
 
 
 def test_pipeline_has_every_component(compiled_pipeline: dict) -> None:
     executors = compiled_pipeline["deploymentSpec"]["executors"]
     names = {name.removeprefix("exec-") for name in executors}
-    assert names == EXPECTED_COMPONENTS
+    assert names == set(PIPELINE_STEPS)
+    assert set(compiled_pipeline["root"]["dag"]["tasks"]) == set(PIPELINE_STEPS), (
+        "KFP names failed steps by task; kfp_failures.PIPELINE_STEPS must match them"
+    )
+
+
+def test_every_step_can_record_its_failure(compiled_pipeline: dict, kubernetes_executors: dict) -> None:
+    """Each step needs the failures prefix and its run id to write a failure record."""
+    for step, task in compiled_pipeline["root"]["dag"]["tasks"].items():
+        assert task["inputs"]["parameters"]["failures_prefix"] == {"componentInputParameter": "failures_prefix"}, step
+    expected_env = [{"name": RUN_ID_ENV, "fieldPath": RUN_ID_FIELD_PATH}]
+    assert {name: spec.get("fieldPathAsEnv") for name, spec in kubernetes_executors.items()} == {
+        f"exec-{step}": expected_env for step in PIPELINE_STEPS
+    }
 
 
 def test_every_component_uses_the_injected_image(compiled_pipeline: dict) -> None:
