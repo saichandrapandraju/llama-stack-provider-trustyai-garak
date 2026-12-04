@@ -562,12 +562,14 @@ def garak_scan(
     )
     log = logging.getLogger("evalhub_garak_scan")
 
-    from llama_stack_provider_trustyai_garak.core.pipeline_steps import redact_config_file, setup_and_run_garak
-    from llama_stack_provider_trustyai_garak.errors import GarakError
     from llama_stack_provider_trustyai_garak.evalhub.kfp_failures import record_step_failure, recording_failure
-    from llama_stack_provider_trustyai_garak.evalhub.s3_utils import create_s3_client, upload_directory
 
-    scan_dir = Path(tempfile.mkdtemp(prefix="garak-scan-"))
+    with recording_failure("garak-scan", failures_prefix):
+        from llama_stack_provider_trustyai_garak.core.pipeline_steps import redact_config_file, setup_and_run_garak
+        from llama_stack_provider_trustyai_garak.errors import GarakError
+        from llama_stack_provider_trustyai_garak.evalhub.s3_utils import create_s3_client, upload_directory
+
+        scan_dir = Path(tempfile.mkdtemp(prefix="garak-scan-"))
 
     def _upload_scan_dir() -> None:
         # config.json holds the resolved api keys; redact (or drop) it before any upload.

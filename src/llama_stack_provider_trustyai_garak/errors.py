@@ -30,6 +30,8 @@ class GarakScanError(GarakError):
     component, can pass the details on.
     """
 
-    def __init__(self, message: str, result):
+    # ``result`` defaults to None so the exception can be pickled and copied
+    # (both rebuild it from its message alone).
+    def __init__(self, message: str, result=None):
         super().__init__(message)
         self.result = result

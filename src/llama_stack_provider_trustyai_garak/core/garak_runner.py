@@ -182,10 +182,11 @@ def write_garak_config(config_file: Path, config: dict) -> None:
     would lead every failure message built from scan.log.
     """
     fd = os.open(config_file, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    # os.open's mode applies only when it creates the file; tighten an existing one
+    # before the keys are written to it.
+    os.fchmod(fd, 0o600)
     with os.fdopen(fd, "w") as f:
         json.dump(config, f, indent=1)
-    # os.open's mode applies only when it creates the file.
-    os.chmod(config_file, 0o600)
 
 
 def _extract_scan_log_issues(log_file: Path) -> list[str]:

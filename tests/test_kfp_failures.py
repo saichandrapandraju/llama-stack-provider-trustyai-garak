@@ -115,21 +115,26 @@ class TestReadFailureRecord:
         record_step_failure("sdg-generate", ValueError("bad model"), PREFIX)
         assert read_failure_record(s3, BUCKET, PREFIX, RUN_ID)["error"] == "bad model"
 
-    @pytest.mark.parametrize("body", [None, b"not json", b"[1, 2]"], ids=["missing", "invalid", "not-an-object"])
-    def test_no_usable_record_reads_as_none(self, in_memory_s3, body):
-        s3 = in_memory_s3()
-        if body is not None:
-            s3.objects[KEY] = body
-        assert read_failure_record(s3, BUCKET, PREFIX, RUN_ID) is None
+    def test_no_record_reads_as_none(self, in_memory_s3):
+        assert read_failure_record(in_memory_s3(), BUCKET, PREFIX, RUN_ID) is None
 
-    def test_s3_errors_read_as_none(self, in_memory_s3):
+    @pytest.mark.parametrize("body", [b"not json", b"[1, 2]"], ids=["invalid", "not-an-object"])
+    def test_an_unparseable_record_raises(self, in_memory_s3, body):
+        s3 = in_memory_s3()
+        s3.objects[KEY] = body
+        with pytest.raises(ValueError):
+            read_failure_record(s3, BUCKET, PREFIX, RUN_ID)
+
+    def test_s3_errors_raise(self, in_memory_s3):
+        """An unreadable record must not look like a step that recorded nothing."""
         s3 = in_memory_s3()
 
         def _down(**kwargs):
             raise ConnectionError("S3 is down")
 
         s3.get_object = _down
-        assert read_failure_record(s3, BUCKET, PREFIX, RUN_ID) is None
+        with pytest.raises(ConnectionError):
+            read_failure_record(s3, BUCKET, PREFIX, RUN_ID)
 
 
 class TestResultFromFailureRecord:
@@ -159,6 +164,20 @@ class TestResultFromFailureRecord:
     def test_the_scan_step_failing_before_garak_ran_names_the_step(self, tmp_path):
         result = result_from_failure_record(failure_record("garak-scan", ValueError("bad config")), tmp_path / "scan")
         assert result.failed_step == "garak-scan"
+
+    def test_an_empty_error_message_reads_as_its_type(self, tmp_path):
+        result = result_from_failure_record(failure_record("validate", TypeError()), tmp_path / "scan")
+        assert result.stderr == "TypeError"
+
+    @pytest.mark.parametrize(
+        "scan",
+        [{"returncode": None}, {"returncode": "x"}, {"returncode": 1, "log_errors": "ERR"}, {"returncode": 0}],
+        ids=["null-returncode", "text-returncode", "log-errors-not-a-list", "describes-a-success"],
+    )
+    def test_a_malformed_record_raises(self, tmp_path, scan):
+        """Never crash the job on it or read it as a successful scan; the adapter falls back."""
+        with pytest.raises((TypeError, ValueError)):
+            result_from_failure_record({"step": "garak-scan", "scan": scan}, tmp_path / "scan")
 
 
 class TestFailedSteps:

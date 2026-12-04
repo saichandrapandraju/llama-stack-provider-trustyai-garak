@@ -95,20 +95,23 @@ def recording_failure(step: str, prefix: str) -> Iterator[None]:
 
 
 def read_failure_record(s3, bucket: str, prefix: str, run_id: str) -> dict[str, Any] | None:
-    """The run's failure record, or None when there is none or it can't be parsed."""
+    """The run's failure record, or None when no step recorded one.
+
+    Raises when there may be a record that can't be read (e.g. S3 is unreachable or
+    denies access) or the record isn't a JSON object, so the caller doesn't mistake
+    an unreadable record for a step that recorded nothing.
+    """
     key = failure_key(prefix, run_id)
     try:
         body = s3.get_object(Bucket=bucket, Key=key)["Body"].read()
     except Exception as exc:
-        if "NoSuchKey" not in type(exc).__name__ and "NoSuchKey" not in str(exc):
-            logger.warning("Could not read s3://%s/%s: %s", bucket, key, exc)
-        return None
-    try:
-        record = json.loads(body)
-    except ValueError as exc:
-        logger.warning("Could not parse s3://%s/%s: %s", bucket, key, exc)
-        return None
-    return record if isinstance(record, dict) else None
+        if "NoSuchKey" in type(exc).__name__ or "NoSuchKey" in str(exc):
+            return None
+        raise
+    record = json.loads(body)
+    if not isinstance(record, dict):
+        raise ValueError(f"s3://{bucket}/{key} is not a JSON object")
+    return record
 
 
 def result_from_failure_record(record: dict[str, Any], report_prefix: Path) -> GarakScanResult:
@@ -116,25 +119,32 @@ def result_from_failure_record(record: dict[str, Any], report_prefix: Path) -> G
 
     A failed garak run keeps its scan details, so the job error reads as in simple
     mode. Any other failure (another step, or the scan step before garak ran) names
-    the step, with its error as the result's stderr.
+    the step, with its error as the result's stderr. Raises ValueError or TypeError
+    for a record that doesn't describe a failure.
     """
     scan = record.get("scan")
     if isinstance(scan, dict):
-        return GarakScanResult(
+        log_errors = scan.get("log_errors") or []
+        if not isinstance(log_errors, list):
+            raise ValueError(f"log_errors is a {type(log_errors).__name__}, not a list")
+        result = GarakScanResult(
             returncode=int(scan.get("returncode", 1)),
             stdout="",
             stderr=str(scan.get("stderr") or ""),
             report_prefix=report_prefix,
             timed_out=bool(scan.get("timed_out", False)),
-            log_errors=[str(line) for line in scan.get("log_errors") or []],
+            log_errors=[str(line) for line in log_errors],
             incomplete_reason=scan.get("incomplete_reason"),
         )
+        if result.success:
+            raise ValueError("the record's scan details describe a successful scan")
+        return result
     error = str(record.get("error") or "")
-    error_type = record.get("error_type")
+    error_type = str(record.get("error_type") or "")
     return GarakScanResult(
         returncode=1,
         stdout="",
-        stderr=f"{error_type}: {error}" if error_type else error,
+        stderr=f"{error_type}: {error}" if error_type and error else (error or error_type or "no error message"),
         report_prefix=report_prefix,
         failed_step=str(record.get("step") or "unknown"),
     )

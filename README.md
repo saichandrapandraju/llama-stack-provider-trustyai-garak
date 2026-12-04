@@ -160,7 +160,8 @@ step and its error (e.g. `KFP step sdg-generate failed: ...`). The scan step als
 uploads what a failed scan produced (the partial report, `scan.log`, a redacted
 `config.json`) to the job's S3 prefix, and the job error names that location. A step
 that fails without recording why (e.g. its pod was killed) is named from the KFP
-run's details.
+run's details. Failure records are small and are not deleted; remove old ones from
+`kfp-runs/` as needed.
 
 Prompt caps do not limit the number of selected probes or guarantee a total request count.
 

@@ -1031,6 +1031,16 @@ class TestGarakScanError:
         assert raised.value.result is failed
         assert isinstance(raised.value, GarakError), "existing `except GarakError` callers still catch it"
 
+    def test_it_can_be_pickled_and_copied(self):
+        import copy
+        import pickle
+
+        from llama_stack_provider_trustyai_garak.errors import GarakScanError
+
+        error = GarakScanError("Garak scan failed: boom", object())
+        assert str(pickle.loads(pickle.dumps(error))) == "Garak scan failed: boom"
+        assert str(copy.copy(error)) == "Garak scan failed: boom"
+
 
 class TestRedactConfigFile:
     def test_redacts_api_keys(self, tmp_path):

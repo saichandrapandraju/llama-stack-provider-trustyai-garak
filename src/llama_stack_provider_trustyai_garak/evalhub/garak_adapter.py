@@ -251,16 +251,10 @@ class GarakAdapter(FrameworkAdapter):
                 except Exception as e:
                     logger.warning("Failed to generate ART HTML report: %s", e)
 
-            # Redact api_key values from config.json before OCI export
-            config_file = scan_dir / "config.json"
-            if config_file.exists():
-                try:
-                    from ..core.pipeline_steps import redact_api_keys
+            # Redact api_key values from config.json (or drop it) before OCI export
+            from ..core.pipeline_steps import redact_config_file
 
-                    cfg = json.loads(config_file.read_text())
-                    config_file.write_text(json.dumps(redact_api_keys(cfg), indent=1))
-                except Exception as exc:
-                    logger.warning("Could not redact config.json: %s", exc)
+            redact_config_file(scan_dir / "config.json")
 
             # Phase 5: Persist artifacts
             oci_artifact = None
@@ -543,6 +537,7 @@ class GarakAdapter(FrameworkAdapter):
             run_sdg_generation,
             setup_and_run_garak,
         )
+        from ..errors import GarakScanError
 
         callbacks.report_status(JobStatusUpdate(status=JobStatus.RUNNING, phase=JobPhase.LOADING_DATA))
         logger.info("Resolving taxonomy for intents scan")
@@ -635,14 +630,18 @@ class GarakAdapter(FrameworkAdapter):
         callbacks.report_status(JobStatusUpdate(status=JobStatus.RUNNING, phase=JobPhase.RUNNING_EVALUATION))
         logger.info("Running Garak intents scan for %s", config.benchmark_id)
         config_json = json.dumps(garak_config_dict)
-        result = setup_and_run_garak(
-            config_json=config_json,
-            prompts_csv_path=prompts_csv_path,
-            scan_dir=scan_dir,
-            timeout_seconds=timeout,
-        )
-
-        return result
+        try:
+            return setup_and_run_garak(
+                config_json=config_json,
+                prompts_csv_path=prompts_csv_path,
+                scan_dir=scan_dir,
+                timeout_seconds=timeout,
+            )
+        except GarakScanError as exc:
+            # The job error is built from the result, worded as in the other modes.
+            if exc.result is None:
+                raise
+            return exc.result
 
     # ------------------------------------------------------------------
     # KFP execution
@@ -790,9 +789,12 @@ class GarakAdapter(FrameworkAdapter):
             self._download_results_from_s3(s3_creds.pop("bucket"), s3_prefix, scan_dir, **s3_creds)
             return GarakScanResult(returncode=0, stdout="", stderr="", report_prefix=report_prefix), scan_dir
 
-        # Polling timed out: the run may still be going and has recorded nothing yet.
+        # Only a FAILED run has a step that failed. After a polling timeout the run may
+        # still be going; a canceled run's interrupted step may show as FAILED but didn't fail.
         result = (
-            None if timed_out else self._kfp_failure_result(kfp_config, kfp_run_id, final_run, s3_prefix, report_prefix)
+            self._kfp_failure_result(kfp_config, kfp_run_id, final_run, s3_prefix, report_prefix)
+            if final_state == "FAILED"
+            else None
         )
         if result is None:
             result = GarakScanResult(
@@ -807,40 +809,47 @@ class GarakAdapter(FrameworkAdapter):
     def _kfp_failure_result(
         self, kfp_config: "KFPConfig", run_id: str, run, s3_prefix: str, report_prefix: Path
     ) -> GarakScanResult | None:
-        """Why a KFP run failed, from the failing step's record or else KFP's run details.
+        """Why a FAILED KFP run failed, from the failing step's record or else KFP's run details.
 
-        Returns None when neither says (e.g. the run was canceled). Points the result
-        at ``s3_prefix`` when the run left files there (e.g. a failed scan's report).
+        Returns None when neither says. Points the result at ``s3_prefix`` when the run
+        left files there (e.g. a failed scan's report).
         """
         from .kfp_failures import failed_steps, failures_prefix, read_failure_record, result_from_failure_record
 
-        record = None
+        result = None
+        read_error = None  # why the failure record couldn't be read, if it couldn't
         artifacts_uri = None
         try:
             s3_creds = self._kfp_s3_credentials(kfp_config)
             bucket = s3_creds.pop("bucket")
-            if bucket:
-                s3 = self._create_s3_client(**s3_creds)
-                record = read_failure_record(s3, bucket, failures_prefix(kfp_config.s3_prefix), run_id)
-                if s3.list_objects_v2(Bucket=bucket, Prefix=f"{s3_prefix}/", MaxKeys=1).get("KeyCount", 0):
-                    artifacts_uri = f"s3://{bucket}/{s3_prefix}"
-            else:
-                logger.warning("No S3 bucket configured; can't read why the KFP run failed")
+            if not bucket:
+                raise ValueError("no S3 bucket is configured")
+            s3 = self._create_s3_client(**s3_creds)
+            if s3.list_objects_v2(Bucket=bucket, Prefix=f"{s3_prefix}/", MaxKeys=1).get("KeyCount", 0):
+                artifacts_uri = f"s3://{bucket}/{s3_prefix}"
+            record = read_failure_record(s3, bucket, failures_prefix(kfp_config.s3_prefix), run_id)
+            if record is not None:
+                result = result_from_failure_record(record, report_prefix)
         except Exception as exc:
-            logger.warning("Could not read the failed KFP run's files from S3: %s", exc)
+            # Capped so the job error (capped at MAX_STDERR_CHARS) still ends with the run id.
+            read_error = f"{type(exc).__name__}: {exc}"[:200]
+            logger.warning("Could not read why KFP run %s failed from S3: %s", run_id, read_error)
 
-        if record is not None:
-            result = result_from_failure_record(record, report_prefix)
-        elif steps := failed_steps(run):
+        if result is None:
+            steps = failed_steps(run)
+            if not steps:
+                return None
+            if read_error:
+                reason = f"its failure record couldn't be read ({read_error})"
+            else:
+                reason = "it recorded no reason (e.g. its pod was killed or ran out of memory)"
             result = GarakScanResult(
                 returncode=1,
                 stdout="",
-                stderr=f"it recorded no reason (e.g. its pod was killed or ran out of memory); see KFP run {run_id}",
+                stderr=f"{reason}; see KFP run {run_id}",
                 report_prefix=report_prefix,
                 failed_step=", ".join(steps),
             )
-        else:
-            return None
         result.artifacts_uri = artifacts_uri
         return result
 
