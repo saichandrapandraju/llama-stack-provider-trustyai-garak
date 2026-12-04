@@ -20,3 +20,16 @@ class BenchmarkNotFoundError(GarakValidationError):
     """Benchmark not found"""
 
     pass
+
+
+class GarakScanError(GarakError):
+    """A garak run that did not produce a complete scan.
+
+    Carries the run's ``GarakScanResult`` (exit code, timeout, incomplete reason,
+    scan.log errors) so callers that only see the exception, such as the KFP scan
+    component, can pass the details on.
+    """
+
+    def __init__(self, message: str, result):
+        super().__init__(message)
+        self.result = result

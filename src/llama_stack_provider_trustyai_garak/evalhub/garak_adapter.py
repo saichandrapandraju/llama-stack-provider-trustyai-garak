@@ -185,9 +185,13 @@ class GarakAdapter(FrameworkAdapter):
                     error_msg = f"Garak scan incomplete: {result.incomplete_reason}"
                 elif result.stderr:
                     error_msg = f"Garak scan failed: {result.stderr[:MAX_STDERR_CHARS]}"
+                elif result.returncode:
+                    error_msg = f"Garak scan failed with exit code {result.returncode} and no stderr"
                 else:
                     error_msg = "Unknown error"
                 error_msg += result.log_errors_excerpt()
+                if result.artifacts_uri:
+                    error_msg += f"\nThe scan's files (report, scan.log) are at {result.artifacts_uri}"
 
                 callbacks.report_status(
                     JobStatusUpdate(
@@ -682,7 +686,7 @@ class GarakAdapter(FrameworkAdapter):
             scan_dir = Path(mkdtemp(prefix="execution-", dir=scan_base))
         s3_prefix = f"{kfp_config.s3_prefix}/{config.id}/{scan_dir.name}"
 
-        from ..core.pipeline_steps import redact_api_keys
+        from ..core.pipeline_steps import read_scan_failure, redact_api_keys
 
         sanitised_config = redact_api_keys(garak_config_dict)
         config_json = json.dumps(sanitised_config)
@@ -770,49 +774,77 @@ class GarakAdapter(FrameworkAdapter):
 
         timed_out = final_state == "TIMED_OUT"
         success = final_state == "SUCCEEDED"
+        report_prefix = scan_dir / "scan"
 
         if success:
             logger.info("Downloading scan results from S3")
-            creds = (
-                self._read_s3_credentials_from_secret(
-                    kfp_config.s3_secret_name,
-                    kfp_config.namespace,
-                )
-                if kfp_config.s3_secret_name
-                else {}
-            )
-            if kfp_config.s3_secret_name and not creds:
-                logger.warning(
-                    "S3 credentials from secret '%s/%s' are empty. "
-                    "Ensure the secret exists and the Job pod's service account "
-                    "has RBAC permissions to read secrets in namespace '%s'. "
-                    "Falling back to environment variables for S3 access. "
-                    "If no environment variables are set, the job will fail "
-                    "as it will not be able to interact with S3.",
-                    kfp_config.namespace,
-                    kfp_config.s3_secret_name,
-                    kfp_config.namespace,
-                )
-            resolved = self._resolve_s3_credentials(kfp_config, creds)
-            self._download_results_from_s3(
-                resolved["bucket"],
-                s3_prefix,
-                scan_dir,
-                endpoint_url=resolved["endpoint_url"],
-                access_key=resolved["access_key"],
-                secret_key=resolved["secret_key"],
-                region=resolved["region"],
-            )
+            self._download_kfp_results(kfp_config, s3_prefix, scan_dir)
+            return GarakScanResult(
+                returncode=0, stdout="", stderr="", report_prefix=report_prefix, timed_out=False
+            ), scan_dir
 
-        report_prefix = scan_dir / "scan"
+        # A failed scan component uploads its partial files and failure.json before
+        # failing (see kfp_pipeline.garak_scan). Fetch them for the job error. Skip it when
+        # polling timed out: the run may still be going and has uploaded nothing yet.
+        result = None
+        artifacts_uri = None
+        if not timed_out:
+            try:
+                downloaded, location = self._download_kfp_results(kfp_config, s3_prefix, scan_dir)
+            except Exception as exc:
+                logger.warning("Could not download the failed KFP run's files from S3: %s", exc)
+            else:
+                if downloaded:
+                    artifacts_uri = location
+                    result = read_scan_failure(scan_dir)
 
-        return GarakScanResult(
-            returncode=0 if success else 1,
-            stdout="",
-            stderr="" if success else f"KFP run ended with state: {final_state}",
-            report_prefix=report_prefix,
-            timed_out=timed_out,
-        ), scan_dir
+        if result is None:
+            result = GarakScanResult(
+                returncode=1,
+                stdout="",
+                stderr=f"KFP run ended with state: {final_state}",
+                report_prefix=report_prefix,
+                timed_out=timed_out,
+            )
+        result.artifacts_uri = artifacts_uri
+        return result, scan_dir
+
+    def _download_kfp_results(self, kfp_config: "KFPConfig", s3_prefix: str, scan_dir: Path) -> tuple[int, str]:
+        """Download a KFP run's files from ``s3_prefix`` into ``scan_dir``.
+
+        Returns the number of files downloaded and their ``s3://`` location.
+        """
+        creds = (
+            self._read_s3_credentials_from_secret(
+                kfp_config.s3_secret_name,
+                kfp_config.namespace,
+            )
+            if kfp_config.s3_secret_name
+            else {}
+        )
+        if kfp_config.s3_secret_name and not creds:
+            logger.warning(
+                "S3 credentials from secret '%s/%s' are empty. "
+                "Ensure the secret exists and the Job pod's service account "
+                "has RBAC permissions to read secrets in namespace '%s'. "
+                "Falling back to environment variables for S3 access. "
+                "If no environment variables are set, the job will fail "
+                "as it will not be able to interact with S3.",
+                kfp_config.namespace,
+                kfp_config.s3_secret_name,
+                kfp_config.namespace,
+            )
+        resolved = self._resolve_s3_credentials(kfp_config, creds)
+        downloaded = self._download_results_from_s3(
+            resolved["bucket"],
+            s3_prefix,
+            scan_dir,
+            endpoint_url=resolved["endpoint_url"],
+            access_key=resolved["access_key"],
+            secret_key=resolved["secret_key"],
+            region=resolved["region"],
+        )
+        return downloaded or 0, f"s3://{resolved['bucket']}/{s3_prefix}"
 
     @staticmethod
     def _create_kfp_client(kfp_config: "KFPConfig"):
@@ -1163,15 +1195,16 @@ class GarakAdapter(FrameworkAdapter):
         access_key: str | None = None,
         secret_key: str | None = None,
         region: str | None = None,
-    ) -> None:
+    ) -> int:
         """Download all scan result files from S3 to a local directory.
 
         Uses pagination to handle prefixes with many objects.
         Explicit credential parameters take precedence over environment variables.
+        Returns the number of files downloaded.
         """
         if not bucket:
             logger.warning("No S3 bucket configured; skipping result download")
-            return
+            return 0
 
         s3 = GarakAdapter._create_s3_client(
             endpoint_url=endpoint_url,
@@ -1200,6 +1233,7 @@ class GarakAdapter(FrameworkAdapter):
             prefix,
             local_dir,
         )
+        return downloaded
 
     def _resolve_profile(self, benchmark_id: str) -> dict:
         """Resolve a benchmark_id to a GarakScanConfig profile dict.

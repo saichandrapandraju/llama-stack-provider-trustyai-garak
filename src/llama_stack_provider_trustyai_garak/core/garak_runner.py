@@ -45,6 +45,9 @@ class GarakScanResult:
     log_errors: list[str] = field(default_factory=list)
     # Set when garak exited 0 but did not finish the scan (see _incomplete_scan_reason).
     incomplete_reason: str | None = None
+    # Where the scan's files can be found when they don't come with the job's results,
+    # e.g. a failed KFP run's files in S3. Added to the job error.
+    artifacts_uri: str | None = None
 
     @property
     def success(self) -> bool:

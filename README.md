@@ -151,6 +151,15 @@ finish, on success or failure. Set `GARAK_RETAIN_SCAN_ARTIFACTS=true` to retain
 local files for debugging; operators enabling retention must manage disk usage.
 Use configured OCI/MLflow artifacts or KFP S3 URIs for durable access.
 
+When a scan fails, the job error says why: garak's exit code and stderr, or why a
+scan garak exited 0 on is incomplete, followed by the first `scan.log` errors. In KFP
+mode the scan component still uploads what the failed scan produced (the partial
+report, `scan.log`, a redacted `config.json`) to the run's S3 prefix, together with
+`failure.json`, which records the reason. The adapter reads it back, so the job error
+matches simple mode and names that S3 location. A failure in an earlier KFP step
+(e.g. SDG), or a scan pod killed before it can upload, still reports only the KFP run
+state.
+
 Prompt caps do not limit the number of selected probes or guarantee a total request count.
 
 SDG accepts bare model IDs such as `Qwen/Qwen3-VL-30B-A3B-Instruct` and routes

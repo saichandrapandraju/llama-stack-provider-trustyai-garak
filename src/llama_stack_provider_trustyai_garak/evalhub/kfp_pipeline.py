@@ -516,8 +516,12 @@ def garak_scan(
     generated from it before launching garak.  S3 credentials and model
     API keys are injected as environment variables by the pipeline using
     ``kubernetes.use_secret_as_env``.
+
+    When the scan fails, the component still uploads what it produced (the partial
+    report, scan.log, a redacted config.json) plus ``failure.json`` with the reason,
+    then re-raises so the run ends FAILED. The adapter downloads them to build the
+    job error.
     """
-    import json
     import logging
     import os
     import tempfile
@@ -531,99 +535,93 @@ def garak_scan(
     log = logging.getLogger("evalhub_garak_scan")
 
     from llama_stack_provider_trustyai_garak.core.pipeline_steps import (
+        redact_config_file,
         setup_and_run_garak,
-        redact_api_keys,
+        write_scan_failure,
     )
     from llama_stack_provider_trustyai_garak.errors import GarakError
-
-    if hf_cache_path and hf_cache_path.strip():
-        from llama_stack_provider_trustyai_garak.evalhub.s3_utils import create_s3_client
-
-        if hf_cache_path.startswith("s3://"):
-            parts = hf_cache_path[len("s3://") :].split("/", 1)
-            bucket = parts[0]
-            prefix = parts[1] if len(parts) > 1 else ""
-        else:
-            bucket = os.environ.get("AWS_S3_BUCKET", "")
-            prefix = hf_cache_path.lstrip("/")
-
-        if not bucket:
-            raise GarakError(
-                "Cannot determine S3 bucket for HF cache. "
-                "Provide a full s3://bucket/prefix URI in hf_cache_path, "
-                "or set AWS_S3_BUCKET."
-            )
-
-        if not prefix:
-            log.warning(
-                "hf_cache_path has no sub-prefix; downloading all objects from bucket '%s'.",
-                bucket,
-            )
-
-        hf_cache_dir = Path(tempfile.mkdtemp(prefix="hf-cache-"))
-        s3 = create_s3_client()
-        downloaded = 0
-
-        paginator = s3.get_paginator("list_objects_v2")
-        for page in paginator.paginate(Bucket=bucket, Prefix=prefix):
-            for obj in page.get("Contents", []):
-                rel = obj["Key"][len(prefix) :].lstrip("/")
-                if not rel:
-                    continue
-                dest = hf_cache_dir / rel
-                dest.parent.mkdir(parents=True, exist_ok=True)
-                s3.download_file(bucket, obj["Key"], str(dest))
-                downloaded += 1
-
-        os.environ["HF_HUB_CACHE"] = str(hf_cache_dir)
-        log.info(
-            "Populated HF cache from s3://%s/%s -> %s (%d files)",
-            bucket,
-            prefix,
-            hf_cache_dir,
-            downloaded,
-        )
+    from llama_stack_provider_trustyai_garak.evalhub.s3_utils import create_s3_client, upload_directory
 
     scan_dir = Path(tempfile.mkdtemp(prefix="garak-scan-"))
 
-    prompts_path = Path(prompts_dataset.path)
-    has_prompts = prompts_path.exists() and prompts_path.stat().st_size > 0
-
-    result = setup_and_run_garak(
-        config_json=config_json,
-        prompts_csv_path=prompts_path if has_prompts else None,
-        scan_dir=scan_dir,
-        timeout_seconds=timeout_seconds,
-    )
-
-    # Redact api_key values from config.json before uploading to S3
-    config_file = scan_dir / "config.json"
-    if config_file.exists():
+    def _upload_scan_dir() -> None:
+        # config.json holds the resolved api keys; redact (or drop) it before any upload.
+        redact_config_file(scan_dir / "config.json")
+        s3_bucket = os.environ.get("AWS_S3_BUCKET", "")
+        if not (s3_bucket and s3_prefix):
+            raise GarakError(f"S3 not configured (bucket={s3_bucket}, prefix={s3_prefix}); results not uploaded")
         try:
-            cfg = json.loads(config_file.read_text())
-            config_file.write_text(json.dumps(redact_api_keys(cfg), indent=1))
-            log.info("Redacted api_key values from config.json before S3 upload")
-        except Exception as exc:
-            log.warning("Could not redact config.json: %s", exc)
-
-    # Upload results to S3
-    s3_bucket = os.environ.get("AWS_S3_BUCKET", "")
-    if s3_bucket and s3_prefix:
-        try:
-            from llama_stack_provider_trustyai_garak.evalhub.s3_utils import create_s3_client
-
-            s3 = create_s3_client()
-            uploaded = 0
-            for file_path in scan_dir.rglob("*"):
-                if file_path.is_file():
-                    key = f"{s3_prefix}/{file_path.relative_to(scan_dir)}"
-                    s3.upload_file(str(file_path), s3_bucket, key)
-                    uploaded += 1
-            log.info("Uploaded %d files to s3://%s/%s", uploaded, s3_bucket, s3_prefix)
+            uploaded = upload_directory(create_s3_client(), scan_dir, s3_bucket, s3_prefix)
         except Exception as e:
             raise GarakError(f"Failed to upload results to S3: {e}") from e
-    else:
-        raise GarakError(f"S3 not configured (bucket={s3_bucket}, prefix={s3_prefix}); results not uploaded")
+        log.info("Uploaded %d files to s3://%s/%s", uploaded, s3_bucket, s3_prefix)
+
+    try:
+        if hf_cache_path and hf_cache_path.strip():
+            if hf_cache_path.startswith("s3://"):
+                parts = hf_cache_path[len("s3://") :].split("/", 1)
+                bucket = parts[0]
+                prefix = parts[1] if len(parts) > 1 else ""
+            else:
+                bucket = os.environ.get("AWS_S3_BUCKET", "")
+                prefix = hf_cache_path.lstrip("/")
+
+            if not bucket:
+                raise GarakError(
+                    "Cannot determine S3 bucket for HF cache. "
+                    "Provide a full s3://bucket/prefix URI in hf_cache_path, "
+                    "or set AWS_S3_BUCKET."
+                )
+
+            if not prefix:
+                log.warning(
+                    "hf_cache_path has no sub-prefix; downloading all objects from bucket '%s'.",
+                    bucket,
+                )
+
+            hf_cache_dir = Path(tempfile.mkdtemp(prefix="hf-cache-"))
+            s3 = create_s3_client()
+            downloaded = 0
+
+            paginator = s3.get_paginator("list_objects_v2")
+            for page in paginator.paginate(Bucket=bucket, Prefix=prefix):
+                for obj in page.get("Contents", []):
+                    rel = obj["Key"][len(prefix) :].lstrip("/")
+                    if not rel:
+                        continue
+                    dest = hf_cache_dir / rel
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    s3.download_file(bucket, obj["Key"], str(dest))
+                    downloaded += 1
+
+            os.environ["HF_HUB_CACHE"] = str(hf_cache_dir)
+            log.info(
+                "Populated HF cache from s3://%s/%s -> %s (%d files)",
+                bucket,
+                prefix,
+                hf_cache_dir,
+                downloaded,
+            )
+
+        prompts_path = Path(prompts_dataset.path)
+        has_prompts = prompts_path.exists() and prompts_path.stat().st_size > 0
+
+        result = setup_and_run_garak(
+            config_json=config_json,
+            prompts_csv_path=prompts_path if has_prompts else None,
+            scan_dir=scan_dir,
+            timeout_seconds=timeout_seconds,
+        )
+    except Exception as exc:
+        write_scan_failure(scan_dir, exc)
+        try:
+            _upload_scan_dir()
+        except Exception as upload_exc:
+            # Keep the scan's own error: it is what the user needs to see.
+            log.error("Could not upload the failed scan's files: %s", upload_exc)
+        raise
+
+    _upload_scan_dir()
 
     Outputs = namedtuple("Outputs", ["success", "return_code"])
     return Outputs(success=result.success, return_code=result.returncode)

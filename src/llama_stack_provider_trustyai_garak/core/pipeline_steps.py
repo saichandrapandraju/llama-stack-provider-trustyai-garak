@@ -17,7 +17,7 @@ from typing import Any
 import pandas as pd
 
 from ..constants import DEFAULT_SDG_FLOW_ID
-from ..errors import GarakError, GarakValidationError
+from ..errors import GarakScanError, GarakValidationError
 
 from .garak_runner import MAX_STDERR_CHARS, GarakScanResult
 
@@ -667,9 +667,85 @@ def setup_and_run_garak(
             )
         error_msg += result.log_errors_excerpt()
         logger.error(error_msg)
-        raise GarakError(error_msg)
+        raise GarakScanError(error_msg, result)
 
     return result
+
+
+# A failed scan's record, written next to its files by the KFP scan component and
+# read back by the adapter, so the job error says why the scan failed.
+SCAN_FAILURE_FILE = "failure.json"
+
+
+def write_scan_failure(scan_dir: Path, exc: BaseException) -> None:
+    """Record why a scan failed in ``scan_dir/failure.json``. Never raises."""
+    record: dict[str, Any] = {"error_type": type(exc).__name__, "error": str(exc)}
+    result = getattr(exc, "result", None)
+    if isinstance(result, GarakScanResult):
+        record["scan"] = {
+            "returncode": result.returncode,
+            "timed_out": result.timed_out,
+            "incomplete_reason": result.incomplete_reason,
+            "stderr": result.stderr[:MAX_STDERR_CHARS] if result.stderr else "",
+            "log_errors": result.log_errors,
+        }
+    try:
+        (scan_dir / SCAN_FAILURE_FILE).write_text(json.dumps(record, indent=1))
+    except OSError as write_exc:
+        logger.warning("Could not write %s: %s", SCAN_FAILURE_FILE, write_exc)
+
+
+def read_scan_failure(scan_dir: Path) -> GarakScanResult | None:
+    """Rebuild the result of a failed scan from ``scan_dir/failure.json``.
+
+    Returns None when there is no readable record. A failure before garak ran (e.g.
+    a config error) has no scan details; its error becomes the result's stderr.
+    """
+    path = scan_dir / SCAN_FAILURE_FILE
+    try:
+        record = json.loads(path.read_text())
+    except (OSError, ValueError) as exc:
+        if path.exists():
+            logger.warning("Could not read %s: %s", path, exc)
+        return None
+    if not isinstance(record, dict):
+        return None
+    report_prefix = scan_dir / "scan"
+    scan = record.get("scan")
+    if isinstance(scan, dict):
+        return GarakScanResult(
+            returncode=int(scan.get("returncode", 1)),
+            stdout="",
+            stderr=str(scan.get("stderr") or ""),
+            report_prefix=report_prefix,
+            timed_out=bool(scan.get("timed_out", False)),
+            log_errors=[str(line) for line in scan.get("log_errors") or []],
+            incomplete_reason=scan.get("incomplete_reason"),
+        )
+    error = str(record.get("error") or "")
+    error_type = record.get("error_type")
+    return GarakScanResult(
+        returncode=1,
+        stdout="",
+        stderr=f"{error_type}: {error}" if error_type else error,
+        report_prefix=report_prefix,
+    )
+
+
+def redact_config_file(config_file: Path) -> None:
+    """Replace the ``api_key`` values in a scan's config.json before it is uploaded.
+
+    ``setup_and_run_garak`` writes the resolved keys into config.json for garak. If the
+    file can't be redacted, it is deleted: an unredacted copy must never be uploaded.
+    """
+    if not config_file.exists():
+        return
+    try:
+        config_file.write_text(json.dumps(redact_api_keys(json.loads(config_file.read_text())), indent=1))
+        logger.info("Redacted api_key values from %s", config_file.name)
+    except Exception as exc:
+        logger.warning("Could not redact %s (%s); deleting it so it is not uploaded", config_file.name, exc)
+        config_file.unlink(missing_ok=True)
 
 
 # ---------------------------------------------------------------------------

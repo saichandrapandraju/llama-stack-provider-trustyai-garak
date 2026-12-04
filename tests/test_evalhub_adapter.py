@@ -5227,3 +5227,287 @@ def test_kfp_execution_uses_owned_scratch_and_cleans_it(monkeypatch, tmp_path, f
         assert adapter.run_benchmark_job(job, callbacks).overall_score == 0.25
     assert not directories[0].exists()
     assert not list((tmp_path / "kfp-cleanup").glob("execution-*"))
+
+
+class _InMemoryS3:
+    """A fake S3 client backed by a dict: what the component uploads, the adapter downloads."""
+
+    def __init__(self, fail_uploads: bool = False):
+        self.objects: dict[str, bytes] = {}
+        self.fail_uploads = fail_uploads
+
+    def upload_file(self, local_path, bucket, key):
+        if self.fail_uploads:
+            raise ConnectionError("S3 is down")
+        self.objects[f"{bucket}/{key}"] = Path(local_path).read_bytes()
+
+    def get_paginator(self, _method):
+        return self
+
+    def paginate(self, Bucket, Prefix):
+        keys = [k[len(Bucket) + 1 :] for k in self.objects if k.startswith(f"{Bucket}/{Prefix}")]
+        return [{"Contents": [{"Key": k} for k in sorted(keys)]}]
+
+    def download_file(self, bucket, key, local_path):
+        Path(local_path).write_bytes(self.objects[f"{bucket}/{key}"])
+
+    def keys(self, prefix: str = "") -> set[str]:
+        return {
+            k.split("/", 1)[1][len(prefix) :].lstrip("/") for k in self.objects if k.split("/", 1)[1].startswith(prefix)
+        }
+
+
+class TestKFPScanFailureReporting:
+    """#197: a failed KFP scan keeps its files and its reason reaches the job error."""
+
+    BUCKET = "bucket"
+    PREFIX = "evalhub-garak/job-1/execution-1"
+
+    @staticmethod
+    def _incomplete_result(scan_dir: Path):
+        from llama_stack_provider_trustyai_garak.core.garak_runner import GarakScanResult
+
+        return GarakScanResult(
+            returncode=0,
+            stdout="",
+            stderr="",
+            report_prefix=scan_dir / "scan",
+            incomplete_reason="the target returned no output for any of the 3 attempt record(s); every request to the model failed",
+            log_errors=[f"2026-12-01 10:00:0{i},000  ERROR  HTTP 500 on request {i}" for i in range(3)],
+        )
+
+    def _run_component(self, monkeypatch, tmp_path, s3, setup_and_run):
+        import tempfile
+
+        from llama_stack_provider_trustyai_garak.evalhub.kfp_pipeline import garak_scan
+
+        monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+        monkeypatch.setenv("AWS_S3_BUCKET", self.BUCKET)
+        monkeypatch.setattr("llama_stack_provider_trustyai_garak.evalhub.s3_utils.create_s3_client", lambda **kw: s3)
+        monkeypatch.setattr(
+            "llama_stack_provider_trustyai_garak.core.pipeline_steps.setup_and_run_garak", setup_and_run
+        )
+        return _get_component_fn(garak_scan)(
+            config_json="{}",
+            s3_prefix=self.PREFIX,
+            timeout_seconds=60,
+            hf_cache_path="",
+            prompts_dataset=SimpleNamespace(path=str(tmp_path / "no-prompts.csv")),
+        )
+
+    def _failing_scan(self, exc_factory):
+        """A setup_and_run_garak that leaves garak's files behind, then raises."""
+
+        def _setup_and_run(config_json, prompts_csv_path, scan_dir, timeout_seconds):
+            (scan_dir / "config.json").write_text(json.dumps({"plugins": {"generators": {"api_key": "sk-real"}}}))
+            (scan_dir / "scan.log").write_text("2026-12-01 10:00:00,000  ERROR  HTTP 500\n")
+            (scan_dir / "scan.report.jsonl").write_text('{"entry_type": "start_run setup"}\n')
+            raise exc_factory(scan_dir)
+
+        return _setup_and_run
+
+    def test_component_uploads_files_and_reason_then_reraises(self, monkeypatch, tmp_path):
+        from llama_stack_provider_trustyai_garak.errors import GarakScanError
+
+        s3 = _InMemoryS3()
+        exc = None
+
+        def _make(scan_dir):
+            nonlocal exc
+            exc = GarakScanError("Garak scan incomplete: ...", self._incomplete_result(scan_dir))
+            return exc
+
+        with pytest.raises(GarakScanError) as raised:
+            self._run_component(monkeypatch, tmp_path, s3, self._failing_scan(_make))
+
+        assert raised.value is exc, "the scan's own error propagates, so the KFP run ends FAILED"
+        assert s3.keys(self.PREFIX) == {"config.json", "failure.json", "scan.log", "scan.report.jsonl"}
+        config = json.loads(s3.objects[f"{self.BUCKET}/{self.PREFIX}/config.json"])
+        assert config["plugins"]["generators"]["api_key"] == "***"
+        failure = json.loads(s3.objects[f"{self.BUCKET}/{self.PREFIX}/failure.json"])
+        assert failure["error_type"] == "GarakScanError"
+        assert failure["scan"]["incomplete_reason"].startswith("the target returned no output")
+        assert len(failure["scan"]["log_errors"]) == 3
+
+    def test_component_failure_before_garak_runs_is_recorded(self, monkeypatch, tmp_path):
+        s3 = _InMemoryS3()
+
+        def _setup_and_run(**kwargs):
+            raise ValueError("config_json is not valid JSON")
+
+        with pytest.raises(ValueError, match="not valid JSON"):
+            self._run_component(monkeypatch, tmp_path, s3, _setup_and_run)
+
+        failure = json.loads(s3.objects[f"{self.BUCKET}/{self.PREFIX}/failure.json"])
+        assert failure == {"error_type": "ValueError", "error": "config_json is not valid JSON"}
+
+    def test_component_keeps_the_scan_error_when_the_upload_fails(self, monkeypatch, tmp_path):
+        from llama_stack_provider_trustyai_garak.errors import GarakScanError
+
+        s3 = _InMemoryS3(fail_uploads=True)
+        scan = self._failing_scan(lambda d: GarakScanError("Garak scan incomplete: ...", self._incomplete_result(d)))
+        with pytest.raises(GarakScanError):
+            self._run_component(monkeypatch, tmp_path, s3, scan)
+
+    def test_component_drops_config_it_cannot_redact(self, monkeypatch, tmp_path):
+        s3 = _InMemoryS3()
+
+        def _setup_and_run(config_json, prompts_csv_path, scan_dir, timeout_seconds):
+            (scan_dir / "config.json").write_text("not json, api_key: sk-real")
+            raise RuntimeError("boom")
+
+        with pytest.raises(RuntimeError):
+            self._run_component(monkeypatch, tmp_path, s3, _setup_and_run)
+        assert "config.json" not in s3.keys(self.PREFIX)
+        assert not any(b"sk-real" in v for v in s3.objects.values())
+
+    def test_component_uploads_on_success(self, monkeypatch, tmp_path):
+        from llama_stack_provider_trustyai_garak.core.garak_runner import GarakScanResult
+
+        s3 = _InMemoryS3()
+
+        def _setup_and_run(config_json, prompts_csv_path, scan_dir, timeout_seconds):
+            (scan_dir / "config.json").write_text(json.dumps({"api_key": "sk-real"}))
+            (scan_dir / "scan.report.jsonl").write_text("{}\n")
+            return GarakScanResult(returncode=0, stdout="", stderr="", report_prefix=scan_dir / "scan")
+
+        outputs = self._run_component(monkeypatch, tmp_path, s3, _setup_and_run)
+        assert outputs.success is True
+        assert s3.keys(self.PREFIX) == {"config.json", "scan.report.jsonl"}
+        assert json.loads(s3.objects[f"{self.BUCKET}/{self.PREFIX}/config.json"]) == {"api_key": "***"}
+
+    # -- adapter side ---------------------------------------------------------
+
+    def _patch_kfp_run(self, monkeypatch, module, final_state, s3):
+        kfp_cfg = SimpleNamespace(
+            endpoint="http://kfp:8080",
+            namespace="ns",
+            s3_secret_name="s3-secret",
+            s3_prefix="evalhub-garak",
+            s3_bucket=self.BUCKET,
+            poll_interval_seconds=5,
+            timeout_seconds=0,
+            pipeline_root="",
+            experiment_name="default",
+        )
+        monkeypatch.setattr(
+            "llama_stack_provider_trustyai_garak.evalhub.kfp_pipeline.KFPConfig.from_env_and_config",
+            staticmethod(lambda _cfg: kfp_cfg),
+        )
+        monkeypatch.setattr(
+            "llama_stack_provider_trustyai_garak.evalhub.kfp_pipeline.evalhub_garak_pipeline", lambda **kw: None
+        )
+        monkeypatch.setattr(
+            module.GarakAdapter,
+            "_create_kfp_client",
+            lambda self, _cfg: SimpleNamespace(
+                create_run_from_pipeline_func=lambda *a, **kw: SimpleNamespace(run_id="run-1")
+            ),
+        )
+        monkeypatch.setattr(module.GarakAdapter, "_poll_kfp_run", staticmethod(lambda *a, **kw: final_state))
+        monkeypatch.setattr(module.GarakAdapter, "_read_s3_credentials_from_secret", staticmethod(lambda *a, **kw: {}))
+        monkeypatch.setattr(
+            module.GarakAdapter,
+            "_resolve_s3_credentials",
+            staticmethod(
+                lambda *a, **kw: {
+                    "bucket": self.BUCKET,
+                    "endpoint_url": None,
+                    "access_key": None,
+                    "secret_key": None,
+                    "region": None,
+                }
+            ),
+        )
+        monkeypatch.setattr(module.GarakAdapter, "_create_s3_client", staticmethod(lambda **kw: s3))
+
+    def _run_via_kfp(self, monkeypatch, tmp_path, final_state, s3):
+        module = _load_evalhub_garak_adapter(monkeypatch)
+        self._patch_kfp_run(monkeypatch, module, final_state, s3)
+        scan_dir = tmp_path / "execution-1"
+        scan_dir.mkdir()
+        job = SimpleNamespace(
+            id="job-1",
+            benchmark_id="trustyai_garak::quick",
+            model=SimpleNamespace(url="http://localhost:8000", name="m"),
+            parameters={},
+        )
+        callbacks = SimpleNamespace(report_status=lambda _u: None)
+        result, _ = module.GarakAdapter()._run_via_kfp(job, callbacks, {"run": {}}, timeout=60, scan_dir=scan_dir)
+        return result
+
+    def test_adapter_reads_the_failure_back(self, monkeypatch, tmp_path):
+        from llama_stack_provider_trustyai_garak.errors import GarakScanError
+
+        s3 = _InMemoryS3()
+        scan = self._failing_scan(lambda d: GarakScanError("Garak scan incomplete: ...", self._incomplete_result(d)))
+        pod_tmp = tmp_path / "pod"
+        pod_tmp.mkdir()
+        with pytest.raises(GarakScanError):
+            self._run_component(monkeypatch, pod_tmp, s3, scan)
+
+        result = self._run_via_kfp(monkeypatch, tmp_path, "FAILED", s3)
+        assert not result.success
+        assert result.incomplete_reason.startswith("the target returned no output")
+        assert len(result.log_errors) == 3
+        assert result.artifacts_uri == f"s3://{self.BUCKET}/{self.PREFIX}"
+
+    def test_adapter_reports_a_failure_before_garak_ran(self, monkeypatch, tmp_path):
+        s3 = _InMemoryS3()
+        s3.objects[f"{self.BUCKET}/{self.PREFIX}/failure.json"] = json.dumps(
+            {"error_type": "GarakError", "error": "Cannot determine S3 bucket for HF cache."}
+        ).encode()
+        result = self._run_via_kfp(monkeypatch, tmp_path, "FAILED", s3)
+        assert result.stderr == "GarakError: Cannot determine S3 bucket for HF cache."
+        assert result.incomplete_reason is None
+
+    def test_adapter_falls_back_to_the_run_state_without_files(self, monkeypatch, tmp_path):
+        """E.g. the SDG step failed, or the pod was killed before uploading."""
+        result = self._run_via_kfp(monkeypatch, tmp_path, "FAILED", _InMemoryS3())
+        assert result.stderr == "KFP run ended with state: FAILED"
+        assert result.artifacts_uri is None
+
+    def test_adapter_falls_back_when_the_download_fails(self, monkeypatch, tmp_path):
+        class _BrokenS3(_InMemoryS3):
+            def paginate(self, Bucket, Prefix):
+                raise ConnectionError("S3 is down")
+
+        result = self._run_via_kfp(monkeypatch, tmp_path, "FAILED", _BrokenS3())
+        assert result.stderr == "KFP run ended with state: FAILED"
+
+    def test_adapter_does_not_download_after_a_poll_timeout(self, monkeypatch, tmp_path):
+        """The run may still be going; it has uploaded nothing worth reading yet."""
+
+        class _UnusedS3(_InMemoryS3):
+            def paginate(self, Bucket, Prefix):
+                raise AssertionError("must not download")
+
+        result = self._run_via_kfp(monkeypatch, tmp_path, "TIMED_OUT", _UnusedS3())
+        assert result.timed_out
+        assert result.artifacts_uri is None
+
+    def test_job_error_matches_simple_mode_and_names_the_files(self, monkeypatch, tmp_path):
+        module = _load_evalhub_garak_adapter(monkeypatch)
+        monkeypatch.setenv("GARAK_SCAN_DIR", str(tmp_path))
+        failed = self._incomplete_result(tmp_path)
+        failed.artifacts_uri = f"s3://{self.BUCKET}/{self.PREFIX}"
+        monkeypatch.setattr(module.GarakAdapter, "_run_via_kfp", lambda self, **kw: (failed, kw["scan_dir"]))
+
+        statuses = []
+        callbacks = SimpleNamespace(report_status=statuses.append, create_oci_artifact=lambda _s: None)
+        job = SimpleNamespace(
+            id="job-1",
+            benchmark_id="trustyai_garak::quick",
+            benchmark_index=0,
+            model=SimpleNamespace(url="http://localhost:8000", name="m"),
+            parameters={"execution_mode": "kfp", "save_sample_results": False},
+            exports=None,
+        )
+        with pytest.raises(RuntimeError) as raised:
+            module.GarakAdapter().run_benchmark_job(job, callbacks)
+
+        message = str(raised.value)
+        assert message.startswith("Garak scan incomplete: the target returned no output")
+        assert "scan.log errors:\n2026-12-01 10:00:00,000  ERROR  HTTP 500 on request 0" in message
+        assert message.endswith(f"The scan's files (report, scan.log) are at s3://{self.BUCKET}/{self.PREFIX}")
+        assert statuses[-1].error_message.message == message

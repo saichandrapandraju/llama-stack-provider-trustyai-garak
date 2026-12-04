@@ -41,3 +41,19 @@ def create_s3_client(
         client_kwargs["config"] = BotoConfig(s3={"addressing_style": "path"})
 
     return boto3.client("s3", **client_kwargs)
+
+
+def upload_directory(s3, local_dir, bucket: str, prefix: str) -> int:
+    """Upload every file under *local_dir* to ``s3://bucket/prefix/<relative path>``.
+
+    Returns the number of files uploaded.
+    """
+    from pathlib import Path
+
+    local_dir = Path(local_dir)
+    uploaded = 0
+    for file_path in sorted(local_dir.rglob("*")):
+        if file_path.is_file():
+            s3.upload_file(str(file_path), bucket, f"{prefix}/{file_path.relative_to(local_dir).as_posix()}")
+            uploaded += 1
+    return uploaded
