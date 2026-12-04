@@ -825,8 +825,13 @@ class GarakAdapter(FrameworkAdapter):
             if not bucket:
                 raise ValueError("no S3 bucket is configured")
             s3 = self._create_s3_client(**s3_creds)
-            if s3.list_objects_v2(Bucket=bucket, Prefix=f"{s3_prefix}/", MaxKeys=1).get("KeyCount", 0):
-                artifacts_uri = f"s3://{bucket}/{s3_prefix}"
+            try:
+                if s3.list_objects_v2(Bucket=bucket, Prefix=f"{s3_prefix}/", MaxKeys=1).get("KeyCount", 0):
+                    artifacts_uri = f"s3://{bucket}/{s3_prefix}"
+            except Exception as exc:
+                # Only for pointing at the files; it mustn't stop the record being read
+                # (e.g. a policy that allows GetObject but not ListBucket).
+                logger.warning("Could not list s3://%s/%s: %s", bucket, s3_prefix, exc)
             record = read_failure_record(s3, bucket, failures_prefix(kfp_config.s3_prefix), run_id)
             if record is not None:
                 result = result_from_failure_record(record, report_prefix)
@@ -836,19 +841,18 @@ class GarakAdapter(FrameworkAdapter):
             logger.warning("Could not read why KFP run %s failed from S3: %s", run_id, read_error)
 
         if result is None:
-            steps = failed_steps(run)
-            if not steps:
-                return None
             if read_error:
                 reason = f"its failure record couldn't be read ({read_error})"
             else:
                 reason = "it recorded no reason (e.g. its pod was killed or ran out of memory)"
+            if steps := failed_steps(run):
+                stderr, failed_step = f"{reason}; see KFP run {run_id}", ", ".join(steps)
+            elif read_error:
+                stderr, failed_step = f"KFP run {run_id} ended with state: FAILED and {reason}", None
+            else:
+                return None
             result = GarakScanResult(
-                returncode=1,
-                stdout="",
-                stderr=f"{reason}; see KFP run {run_id}",
-                report_prefix=report_prefix,
-                failed_step=", ".join(steps),
+                returncode=1, stdout="", stderr=stderr, report_prefix=report_prefix, failed_step=failed_step
             )
         result.artifacts_uri = artifacts_uri
         return result

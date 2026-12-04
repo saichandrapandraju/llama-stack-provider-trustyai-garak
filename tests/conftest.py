@@ -37,8 +37,10 @@ class InMemoryS3:
     def __init__(self, fail_uploads: bool = False):
         self.objects: dict[str, bytes] = {}
         self.fail_uploads = fail_uploads
+        self.upload_attempts: list[str] = []
 
     def upload_file(self, local_path, bucket, key):
+        self.upload_attempts.append(f"{bucket}/{key}")
         if self.fail_uploads:
             raise ConnectionError("S3 is down")
         self.objects[f"{bucket}/{key}"] = Path(local_path).read_bytes()

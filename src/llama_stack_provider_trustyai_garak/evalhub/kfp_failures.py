@@ -119,35 +119,44 @@ def result_from_failure_record(record: dict[str, Any], report_prefix: Path) -> G
 
     A failed garak run keeps its scan details, so the job error reads as in simple
     mode. Any other failure (another step, or the scan step before garak ran) names
-    the step, with its error as the result's stderr. Raises ValueError or TypeError
-    for a record that doesn't describe a failure.
+    the step, with its error as the result's stderr. Raises ValueError for a record
+    that isn't in the format :func:`failure_record` writes or doesn't describe a
+    failure, so the caller falls back instead of reporting made-up details.
     """
-    scan = record.get("scan")
-    if isinstance(scan, dict):
-        log_errors = scan.get("log_errors") or []
-        if not isinstance(log_errors, list):
-            raise ValueError(f"log_errors is a {type(log_errors).__name__}, not a list")
+    step = _field(record, "step", str)
+    error_type = _field(record, "error_type", str)
+    error = _field(record, "error", str)
+    if "scan" in record:
+        scan = _field(record, "scan", dict)
         result = GarakScanResult(
-            returncode=int(scan.get("returncode", 1)),
+            returncode=_field(scan, "returncode", int),
             stdout="",
-            stderr=str(scan.get("stderr") or ""),
+            stderr=_field(scan, "stderr", str),
             report_prefix=report_prefix,
-            timed_out=bool(scan.get("timed_out", False)),
-            log_errors=[str(line) for line in log_errors],
-            incomplete_reason=scan.get("incomplete_reason"),
+            timed_out=_field(scan, "timed_out", bool),
+            log_errors=[str(line) for line in _field(scan, "log_errors", list)],
+            incomplete_reason=_field(scan, "incomplete_reason", (str, type(None))),
         )
         if result.success:
             raise ValueError("the record's scan details describe a successful scan")
         return result
-    error = str(record.get("error") or "")
-    error_type = str(record.get("error_type") or "")
     return GarakScanResult(
         returncode=1,
         stdout="",
-        stderr=f"{error_type}: {error}" if error_type and error else (error or error_type or "no error message"),
+        stderr=f"{error_type}: {error}" if error else error_type,
         report_prefix=report_prefix,
-        failed_step=str(record.get("step") or "unknown"),
+        failed_step=step,
     )
+
+
+def _field(obj: dict[str, Any], name: str, types: type | tuple[type, ...]) -> Any:
+    """``obj[name]``, which must be present and of ``types``."""
+    if name not in obj:
+        raise ValueError(f"failure record has no {name!r}")
+    value = obj[name]
+    if not isinstance(value, types):
+        raise ValueError(f"failure record's {name!r} is a {type(value).__name__}")
+    return value
 
 
 def failed_steps(run) -> list[str]:

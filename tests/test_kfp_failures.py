@@ -170,14 +170,31 @@ class TestResultFromFailureRecord:
         assert result.stderr == "TypeError"
 
     @pytest.mark.parametrize(
-        "scan",
-        [{"returncode": None}, {"returncode": "x"}, {"returncode": 1, "log_errors": "ERR"}, {"returncode": 0}],
-        ids=["null-returncode", "text-returncode", "log-errors-not-a-list", "describes-a-success"],
+        "scan_changes",
+        [
+            {"returncode": None},
+            {"returncode": "1"},
+            {"timed_out": "false"},
+            {"log_errors": "ERR"},
+            {"incomplete_reason": 3},
+            {"returncode": 0, "timed_out": False, "incomplete_reason": None},
+        ],
+        ids=["null-returncode", "text-returncode", "text-timed-out", "text-log-errors", "number-reason", "a-success"],
     )
-    def test_a_malformed_record_raises(self, tmp_path, scan):
-        """Never crash the job on it or read it as a successful scan; the adapter falls back."""
-        with pytest.raises((TypeError, ValueError)):
-            result_from_failure_record({"step": "garak-scan", "scan": scan}, tmp_path / "scan")
+    def test_malformed_scan_details_raise(self, tmp_path, scan_changes):
+        """Never crash the job, invent details or read a success; the adapter falls back."""
+        record = failure_record("garak-scan", _scan_error(tmp_path))
+        record["scan"].update(scan_changes)
+        with pytest.raises(ValueError):
+            result_from_failure_record(record, tmp_path / "scan")
+
+    @pytest.mark.parametrize("field", ["step", "error_type", "error"])
+    def test_a_record_missing_a_field_raises(self, tmp_path, field):
+        """Rather than reporting an 'unknown' step that KFP's run details could name."""
+        record = failure_record("sdg-generate", ValueError("bad model"))
+        del record[field]
+        with pytest.raises(ValueError, match=field):
+            result_from_failure_record(record, tmp_path / "scan")
 
 
 class TestFailedSteps:

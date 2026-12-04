@@ -5383,20 +5383,34 @@ class TestKFPFailureReporting:
 
         return self._failing_scan(lambda d: GarakScanError("Garak scan incomplete: ...", self._incomplete_result(d)))
 
-    def test_scan_step_uploads_its_files_and_records_why(self, monkeypatch, tmp_path, in_memory_s3):
+    @pytest.mark.parametrize("failure", ["incomplete", "nonzero-exit"])
+    def test_scan_step_uploads_its_files_and_records_why(self, monkeypatch, tmp_path, in_memory_s3, failure):
+        from llama_stack_provider_trustyai_garak.core.garak_runner import GarakScanResult
         from llama_stack_provider_trustyai_garak.errors import GarakScanError
 
+        if failure == "incomplete":
+            scan = self._incomplete_scan()
+        else:
+            scan = self._failing_scan(
+                lambda d: GarakScanError(
+                    "Garak scan failed (rc=2, timed_out=False): boom",
+                    GarakScanResult(returncode=2, stdout="", stderr="boom", report_prefix=d / "scan"),
+                )
+            )
         s3 = in_memory_s3()
         with pytest.raises(GarakScanError):
-            self._run_scan_step(monkeypatch, tmp_path, s3, self._incomplete_scan())
+            self._run_scan_step(monkeypatch, tmp_path, s3, scan)
 
         assert s3.keys(self.PREFIX) == {"config.json", "scan.log", "scan.report.jsonl"}
         config = json.loads(s3.objects[f"{self.BUCKET}/{self.PREFIX}/config.json"])
         assert config["plugins"]["generators"]["api_key"] == "***"
         record = json.loads(s3.objects[self.record_key])
         assert record["step"] == "garak-scan"
-        assert record["scan"]["incomplete_reason"].startswith("the target returned no output")
-        assert len(record["scan"]["log_errors"]) == 3
+        if failure == "incomplete":
+            assert record["scan"]["incomplete_reason"].startswith("the target returned no output")
+            assert len(record["scan"]["log_errors"]) == 3
+        else:
+            assert (record["scan"]["returncode"], record["scan"]["stderr"]) == (2, "boom")
 
     def test_scan_step_records_a_failure_before_garak_ran(self, monkeypatch, tmp_path, in_memory_s3):
         s3 = in_memory_s3()
@@ -5443,6 +5457,8 @@ class TestKFPFailureReporting:
         s3 = in_memory_s3(fail_uploads=True)
         with pytest.raises(GarakScanError):
             self._run_scan_step(monkeypatch, tmp_path, s3, self._incomplete_scan())
+        assert s3.upload_attempts, "the failed scan's files were not even tried"
+        assert all(key.startswith(f"{self.BUCKET}/{self.PREFIX}/") for key in s3.upload_attempts)
         assert json.loads(s3.objects[self.record_key])["error_type"] == "GarakScanError"
 
     def test_scan_step_drops_config_it_cannot_redact(self, monkeypatch, tmp_path, in_memory_s3):
@@ -5616,12 +5632,45 @@ class TestKFPFailureReporting:
 
     def test_adapter_reports_a_malformed_record_as_unreadable(self, monkeypatch, tmp_path, in_memory_s3):
         s3 = in_memory_s3()
-        s3.objects[self.record_key] = json.dumps({"step": "garak-scan", "scan": {"returncode": None}}).encode()
+        from llama_stack_provider_trustyai_garak.evalhub.kfp_failures import failure_record
+
+        record = failure_record("garak-scan", ValueError("boom"))
+        record["step"] = None
+        s3.objects[self.record_key] = json.dumps(record).encode()
 
         result = self._run_via_kfp(monkeypatch, tmp_path, s3, final_run=self._kfp_run("garak-scan"))
-        assert result.failed_step == "garak-scan"
-        assert result.stderr.startswith("its failure record couldn't be read (TypeError:")
+        assert result.failed_step == "garak-scan", "named from KFP's run details, not made up"
+        assert result.stderr.startswith("its failure record couldn't be read (ValueError:")
         assert self.RUN_ID in result.stderr
+
+    def test_adapter_reads_the_record_when_it_cannot_list_the_job_files(self, monkeypatch, tmp_path, in_memory_s3):
+        """E.g. a bucket policy that allows GetObject but not ListBucket."""
+        from llama_stack_provider_trustyai_garak.evalhub.kfp_failures import failure_record
+
+        s3 = in_memory_s3()
+        s3.objects[self.record_key] = json.dumps(failure_record("sdg-generate", ValueError("no rows"))).encode()
+
+        def _denied(**kwargs):
+            raise PermissionError("AccessDenied: ListBucket")
+
+        s3.list_objects_v2 = _denied
+        result = self._run_via_kfp(monkeypatch, tmp_path, s3, final_run=self._kfp_run("sdg-generate"))
+        assert (result.failed_step, result.stderr) == ("sdg-generate", "ValueError: no rows")
+        assert result.artifacts_uri is None
+
+    def test_adapter_reports_an_unreadable_record_without_a_step_to_name(self, monkeypatch, tmp_path, in_memory_s3):
+        s3 = in_memory_s3()
+
+        def _down(**kwargs):
+            raise ConnectionError("S3 is down")
+
+        s3.get_object = s3.list_objects_v2 = _down
+        result = self._run_via_kfp(monkeypatch, tmp_path, s3, final_run=self._kfp_run())
+        assert result.failed_step is None
+        assert result.stderr == (
+            f"KFP run {self.RUN_ID} ended with state: FAILED and its failure record couldn't be read "
+            "(ConnectionError: S3 is down)"
+        )
 
     def test_adapter_falls_back_to_the_run_state(self, monkeypatch, tmp_path, in_memory_s3):
         """A FAILED run with no record and no failed step to name."""
