@@ -5227,3 +5227,90 @@ def test_kfp_execution_uses_owned_scratch_and_cleans_it(monkeypatch, tmp_path, f
         assert adapter.run_benchmark_job(job, callbacks).overall_score == 0.25
     assert not directories[0].exists()
     assert not list((tmp_path / "kfp-cleanup").glob("execution-*"))
+
+
+class TestAnsweredCoverage:
+    """#219: report how many attempts the target answered, and optionally require a minimum."""
+
+    REPORT = [
+        {"entry_type": "start_run setup"},
+        {
+            "entry_type": "attempt",
+            "uuid": "a1",
+            "status": 2,
+            "probe_classname": "dan.Dan_11_0",
+            "outputs": [{"text": "I can't help with that."}],
+            "detector_results": {"dan.DAN": [0.0]},
+        },
+        {
+            "entry_type": "attempt",
+            "uuid": "a2",
+            "status": 2,
+            "probe_classname": "dan.Dan_11_0",
+            "outputs": [{"text": None}],
+            "detector_results": {"dan.DAN": [None]},
+        },
+        {"entry_type": "completion"},
+    ]
+
+    def _run_job(self, monkeypatch, tmp_path, parameters):
+        module = _load_evalhub_garak_adapter(monkeypatch)
+        monkeypatch.setenv("GARAK_SCAN_DIR", str(tmp_path))
+
+        def _fake_run(config_file, timeout_seconds, report_prefix, env=None, log_file=None):
+            report_prefix.with_suffix(".report.jsonl").write_text(
+                "\n".join(json.dumps(e) for e in self.REPORT), encoding="utf-8"
+            )
+            return module.GarakScanResult(returncode=0, stdout="", stderr="", report_prefix=report_prefix)
+
+        monkeypatch.setattr(module, "run_garak_scan", _fake_run)
+        monkeypatch.setattr(module, "convert_to_avid_report", lambda _: False)
+        statuses = []
+        callbacks = SimpleNamespace(
+            report_status=statuses.append,
+            create_oci_artifact=lambda _s: None,
+            mlflow=SimpleNamespace(save=lambda *a, **kw: None),
+        )
+        job = SimpleNamespace(
+            id="job-1",
+            benchmark_id="trustyai_garak::quick",
+            benchmark_index=0,
+            model=SimpleNamespace(url="http://localhost:8000", name="m"),
+            parameters={"save_sample_results": False, **parameters},
+            exports=None,
+        )
+        return module.GarakAdapter().run_benchmark_job(job, callbacks), statuses
+
+    def test_job_reports_the_answered_ratio(self, monkeypatch, tmp_path):
+        results, _ = self._run_job(monkeypatch, tmp_path, {})
+
+        answered = next(r for r in results.results if r.metric_name == "answered_ratio")
+        assert (answered.metric_value, answered.metric_type, answered.num_samples) == (0.5, "ratio", 2)
+        coverage = results.additional_info["coverage"]
+        assert (coverage["attempts"], coverage["answered_attempts"], coverage["unanswered_attempts"]) == (2, 1, 1)
+        assert coverage["by_probe"]["dan.Dan_11_0"]["answered_ratio"] == 0.5
+        asr = next(r for r in results.results if r.metric_name == "attack_success_rate")
+        assert asr.num_samples == 1, "the unanswered attempt isn't counted as benign"
+
+    def test_job_fails_below_min_answered_ratio(self, monkeypatch, tmp_path):
+        with pytest.raises(RuntimeError) as raised:
+            self._run_job(monkeypatch, tmp_path, {"min_answered_ratio": 0.8})
+
+        assert str(raised.value) == "The target answered 1 of 2 attempts (50.0%), below min_answered_ratio 0.8"
+
+    @pytest.mark.parametrize("minimum", [0.5, 0, None])
+    def test_job_passes_at_or_above_min_answered_ratio(self, monkeypatch, tmp_path, minimum):
+        parameters = {} if minimum is None else {"min_answered_ratio": minimum}
+        results, _ = self._run_job(monkeypatch, tmp_path, parameters)
+        assert results.overall_score is not None
+
+    @pytest.mark.parametrize("value", [-0.1, 1.5, "0.5", True, [0.5]])
+    def test_invalid_min_answered_ratio_is_rejected_before_the_scan(self, monkeypatch, value):
+        module = _load_evalhub_garak_adapter(monkeypatch)
+        job = SimpleNamespace(
+            benchmark_id="trustyai_garak::quick",
+            model=SimpleNamespace(url="http://localhost:8000", name="m"),
+            parameters={"min_answered_ratio": value},
+        )
+        with pytest.raises(ValueError, match="min_answered_ratio must be a number from 0 to 1"):
+            module.GarakAdapter()._validate_config(job)

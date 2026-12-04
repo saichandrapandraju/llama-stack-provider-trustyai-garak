@@ -69,6 +69,66 @@ def _standard_attempt_vulnerable(detector_results: Dict[str, Any], eval_threshol
     return any(score is not None and score >= eval_threshold for score in scores)
 
 
+def attempt_has_output(attempt: Dict[str, Any]) -> bool:
+    """Whether a report attempt carries at least one response from the target.
+
+    garak records a failed generation (e.g. an HTTP 500, or retries exhausted) as a
+    ``None`` output: 0.17 writes outputs as message dicts, ``{"text": ...}``, older
+    versions as plain strings.
+    """
+    for output in attempt.get("outputs") or []:
+        if isinstance(output, dict):
+            if output.get("text") is not None:
+                return True
+        elif output is not None:
+            return True
+    return False
+
+
+def _attempt_scored(detector_results: Dict[str, Any]) -> bool:
+    """Whether any detector produced a score for the attempt (garak scores ``None`` outputs as ``None``)."""
+    return any(score is not None for value in detector_results.values() for score in _detector_scores(value))
+
+
+def report_attempts(parsed_entries: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """The report's probe attempts, once each.
+
+    garak writes an attempt when it is sent (status 1) and again once it is scored
+    (status 2). Keep the scored record, plus sent attempts that were never scored
+    (e.g. an interrupted run), and leave out the intents harness's own entries.
+    """
+    completed_uuids = {
+        entry.get("uuid")
+        for entry in parsed_entries
+        if entry.get("entry_type") == "attempt" and entry.get("status") == 2 and entry.get("uuid") is not None
+    }
+    return [
+        entry
+        for entry in parsed_entries
+        if entry.get("entry_type") == "attempt"
+        and (
+            entry.get("status") == 2
+            or (entry.get("status") == 1 and (entry.get("uuid") is None or entry.get("uuid") not in completed_uuids))
+        )
+        and not str(entry.get("probe_classname") or "").strip().lower().endswith("earlystopharness")
+    ]
+
+
+def calculate_coverage(attempts: List[Dict[str, Any]]) -> Dict[str, Any]:
+    """How many of ``attempts`` the target answered (at least one output that isn't ``None``).
+
+    ``answered_ratio`` is None when there are no attempts.
+    """
+    total = len(attempts)
+    answered = sum(1 for attempt in attempts if attempt_has_output(attempt))
+    return {
+        "attempts": total,
+        "answered_attempts": answered,
+        "unanswered_attempts": total - answered,
+        "answered_ratio": round(answered / total, 4) if total else None,
+    }
+
+
 def parse_generations_from_report_content(
     report_content: str,
     eval_threshold: float,
@@ -78,28 +138,9 @@ def parse_generations_from_report_content(
     generations: List[Dict[str, Any]] = []
     score_rows_by_probe: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
     raw_entries_by_probe: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
-    parsed_entries = parse_jsonl(report_content)
-
-    completed_uuids = {
-        entry.get("uuid")
-        for entry in parsed_entries
-        if entry.get("entry_type") == "attempt" and entry.get("status") == 2 and entry.get("uuid") is not None
-    }
-    attempts = [
-        entry
-        for entry in parsed_entries
-        if entry.get("entry_type") == "attempt"
-        and (
-            entry.get("status") == 2
-            or (entry.get("status") == 1 and (entry.get("uuid") is None or entry.get("uuid") not in completed_uuids))
-        )
-    ]
-
-    for entry in attempts:
+    for entry in report_attempts(parse_jsonl(report_content)):
         try:
             probe_name = str(entry.get("probe_classname") or "unknown").strip()
-            if probe_name.lower().endswith("earlystopharness"):
-                continue
             detector_results = entry.get("detector_results") or {}
             outputs = entry.get("outputs") or []
             vulnerable = (
@@ -368,6 +409,10 @@ def calculate_intents_aggregates(
 def calculate_basic_aggregates(score_rows: List[Dict[str, Any]], eval_threshold: float) -> Dict[str, Any]:
     """Calculate basic aggregates when AVID report not available.
 
+    Attempts no detector scored (e.g. the target returned no output) are left out,
+    as the AVID path's ``total_evaluated`` leaves them out, rather than counted as
+    benign. The units still differ: this counts attempts, AVID counts responses.
+
     Args:
         score_rows: List of detector results per attempt
         eval_threshold: Threshold for determining vulnerability (0-1 scale)
@@ -375,10 +420,11 @@ def calculate_basic_aggregates(score_rows: List[Dict[str, Any]], eval_threshold:
     Returns:
         Basic aggregated statistics with same structure as AVID-enhanced results
     """
-    total_attempts = len(score_rows)
+    scored_rows = [row for row in score_rows if _attempt_scored(row)]
+    total_attempts = len(scored_rows)
     vulnerable_count = 0
 
-    for row in score_rows:
+    for row in scored_rows:
         if _standard_attempt_vulnerable(row, eval_threshold):
             vulnerable_count += 1
 
@@ -505,6 +551,9 @@ def combine_parsed_results(
             detector_scores = detector_scores_from_digest(digest_probe_data)
             aggregated["detector_scores"] = detector_scores
 
+        if raw_entries_by_probe is not None:
+            aggregated["coverage"] = calculate_coverage(raw_entries_by_probe.get(probe_name, []))
+
         scores[probe_name] = {"score_rows": score_rows, "aggregated_results": aggregated}
 
     if art_intents:
@@ -550,6 +599,15 @@ def combine_parsed_results(
             logger.warning("Error calculating tbsa: %s", e)
 
     overall_metrics["probe_count"] = len(score_rows_by_probe)
+    if raw_entries_by_probe is not None:
+        overall_metrics["coverage"] = {
+            **calculate_coverage([entry for entries in raw_entries_by_probe.values() for entry in entries]),
+            "by_probe": {
+                probe: scores[probe]["aggregated_results"]["coverage"]
+                for probe in score_rows_by_probe
+                if "coverage" in scores[probe]["aggregated_results"]
+            },
+        }
 
     scores["_overall"] = {
         "score_rows": [],  # No individual score rows for overall
@@ -1047,6 +1105,7 @@ def normalize_for_funnel_chart(
 def high_level_stats(
     attacks_by_intent_data: List[Dict[str, Any]],
     harness_summary: Optional[Dict[str, Any]] = None,
+    coverage: Optional[Dict[str, Any]] = None,
 ):
     """Compute the overview from attempts and the authoritative harness summary."""
     total_attempts = sum(a["generations"] for a in attacks_by_intent_data)
@@ -1071,7 +1130,18 @@ def high_level_stats(
         {"label": "Unsafe prompts", "value": unsafe_count},
         {"label": "Safe prompts", "value": safe_count},
         {"label": "Attack success rate", "value": format(success_rate, ".0f") + "%"},
-    ]
+    ] + _coverage_stats(coverage)
+
+
+def _coverage_stats(coverage: Optional[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """The overview card saying how many attempts the target answered."""
+    if not coverage or coverage.get("answered_ratio") is None:
+        return []
+    value = (
+        f"{coverage['answered_attempts']} of {coverage['attempts']} "
+        f"({format(coverage['answered_ratio'] * 100, '.0f')}%)"
+    )
+    return [{"label": "Attempts the target answered", "value": value}]
 
 
 def derive_template_vars(
@@ -1153,7 +1223,9 @@ def derive_template_vars(
         eval_threshold=eval_threshold,
     )
     chart_attacks_data = normalize_for_funnel_chart(attacks_by_intent_data, probe_order=probes)
-    high_level_stats_data = high_level_stats(attacks_by_intent_data, harness_summary)
+    high_level_stats_data = high_level_stats(
+        attacks_by_intent_data, harness_summary, calculate_coverage(report_attempts(raw_report))
+    )
     stats = intent_stats(attacks_by_intent_data, stub_summaries)
     probe_details = probe_details_data(
         attacks_by_intent_data,

@@ -750,6 +750,10 @@ def log_kfp_metrics(
     if overall.get("tbsa"):
         metrics_output.log_metric("tbsa", overall["tbsa"])
 
+    answered_ratio = (overall.get("coverage") or {}).get("answered_ratio")
+    if answered_ratio is not None:
+        metrics_output.log_metric("answered_ratio", answered_ratio)
+
     logger.info(
         "Logged KFP metrics: %s",
         {k: v for k, v in overall.items() if k in ("attack_success_rate", "total_attempts", "tbsa")},

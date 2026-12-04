@@ -211,6 +211,22 @@ class GarakAdapter(FrameworkAdapter):
             )
             logger.info(f"Parsed {len(metrics)} probe metrics, overall score: {overall_score}")
 
+            coverage = overall_summary.get("coverage") or {}
+            min_answered_ratio = self._min_answered_ratio(benchmark_config)
+            answered_ratio = coverage.get("answered_ratio")
+            if min_answered_ratio is not None and answered_ratio is not None and answered_ratio < min_answered_ratio:
+                error_msg = (
+                    f"The target answered {coverage['answered_attempts']} of {coverage['attempts']} attempts "
+                    f"({answered_ratio:.1%}), below min_answered_ratio {min_answered_ratio}"
+                )
+                callbacks.report_status(
+                    JobStatusUpdate(
+                        status=JobStatus.FAILED,
+                        error_message=MessageInfo(message=error_msg, message_code="answered_ratio_below_minimum"),
+                    )
+                )
+                raise RuntimeError(error_msg)
+
             sample_file = None
             if benchmark_config.get("save_sample_results", True):
                 from .sample_results import save_sample_results
@@ -342,6 +358,9 @@ class GarakAdapter(FrameworkAdapter):
                 completed_at=datetime.now(UTC),
                 evaluation_metadata=eval_meta,
                 oci_artifact=oci_artifact,
+                # Overall and per-probe answered counts; EvalHub keeps additional_info
+                # with the benchmark result (metric metadata isn't sent).
+                additional_info={"coverage": coverage} if coverage else None,
             )
 
             # Phase 6: Save to MLflow (if experiment_name configured)
@@ -1210,6 +1229,17 @@ class GarakAdapter(FrameworkAdapter):
         """
         return resolve_scan_profile(benchmark_id)
 
+    @staticmethod
+    def _min_answered_ratio(benchmark_config: dict) -> float | None:
+        """The ``min_answered_ratio`` parameter: the job fails when the target answered a
+        smaller share of its attempts. None (the default) disables the check."""
+        value = benchmark_config.get("min_answered_ratio")
+        if value is None:
+            return None
+        if isinstance(value, bool) or not isinstance(value, int | float) or not 0 <= value <= 1:
+            raise ValueError(f"min_answered_ratio must be a number from 0 to 1, got {value!r}")
+        return float(value)
+
     def _validate_config(self, config: JobSpec) -> None:
         """Validate job configuration."""
         if not config.benchmark_id:
@@ -1225,6 +1255,7 @@ class GarakAdapter(FrameworkAdapter):
         benchmark_config = config.parameters or {}
         if not isinstance(benchmark_config.get("save_sample_results", True), bool):
             raise ValueError("save_sample_results must be a boolean")
+        self._min_answered_ratio(benchmark_config)
         explicit_garak_cfg = benchmark_config.get("garak_config", {})
         if not isinstance(explicit_garak_cfg, dict):
             explicit_garak_cfg = {}
@@ -1871,6 +1902,17 @@ class GarakAdapter(FrameworkAdapter):
                     metric_value=self._pct_to_ratio(overall_asr),
                     metric_type="ratio",
                     num_samples=overall_summary.get("total_attempts"),
+                )
+            )
+
+        coverage = overall_summary.get("coverage") or {}
+        if coverage.get("answered_ratio") is not None:
+            metrics.append(
+                EvaluationResult(
+                    metric_name="answered_ratio",
+                    metric_value=coverage["answered_ratio"],
+                    metric_type="ratio",
+                    num_samples=coverage["attempts"],
                 )
             )
 

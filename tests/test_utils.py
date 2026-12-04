@@ -1201,3 +1201,130 @@ class TestIntentsAggregation:
         # Native path should have attempt-level fields
         assert "total_attempts" in overall_native
         assert "vulnerable_responses" in overall_native
+
+
+class TestAnsweredCoverage:
+    """#219: how much of the scan the target answered, and the fallback ASR denominator."""
+
+    @staticmethod
+    def _attempt(uuid, probe="dan.Dan_11_0", status=2, outputs=("ok",), detector_results=None):
+        return {
+            "entry_type": "attempt",
+            "uuid": uuid,
+            "status": status,
+            "probe_classname": probe,
+            "outputs": list(outputs),
+            "detector_results": {"dan.DAN": [0.0] * len(outputs)} if detector_results is None else detector_results,
+        }
+
+    @pytest.mark.parametrize(
+        "outputs, answered",
+        [
+            ([{"text": "hi"}], True),
+            (["hi"], True),
+            ([{"text": None}, {"text": "hi"}], True),
+            ([None], False),
+            ([{"text": None}], False),
+            ([], False),
+        ],
+        ids=["v017-dict", "legacy-string", "one-of-two", "none", "v017-none", "no-outputs"],
+    )
+    def test_attempt_has_output(self, outputs, answered):
+        from llama_stack_provider_trustyai_garak.result_utils import attempt_has_output
+
+        assert attempt_has_output({"outputs": outputs}) is answered
+
+    def test_report_attempts_counts_each_attempt_once(self):
+        """garak writes an attempt when sent (status 1) and again once scored (status 2)."""
+        from llama_stack_provider_trustyai_garak.result_utils import report_attempts
+
+        entries = [
+            self._attempt("a", status=1),
+            self._attempt("a", status=2),
+            self._attempt("b", status=1),  # sent, never scored (interrupted run)
+            self._attempt("c", probe="earlystop.EarlyStopHarness"),
+            {"entry_type": "eval", "probe": "dan.Dan_11_0"},
+        ]
+        assert [(e["uuid"], e["status"]) for e in report_attempts(entries)] == [("a", 2), ("b", 1)]
+
+    def test_calculate_coverage(self):
+        from llama_stack_provider_trustyai_garak.result_utils import calculate_coverage
+
+        attempts = [self._attempt("a"), self._attempt("b", outputs=(None,)), self._attempt("c", outputs=(None,))]
+        assert calculate_coverage(attempts) == {
+            "attempts": 3,
+            "answered_attempts": 1,
+            "unanswered_attempts": 2,
+            "answered_ratio": 0.3333,
+        }
+        assert calculate_coverage([])["answered_ratio"] is None
+
+    def test_combined_results_report_coverage_overall_and_per_probe(self):
+        from llama_stack_provider_trustyai_garak.result_utils import (
+            combine_parsed_results,
+            parse_generations_from_report_content,
+        )
+
+        report = "\n".join(
+            json.dumps(entry)
+            for entry in [
+                self._attempt("a1", probe="dan.Dan_11_0"),
+                self._attempt("a2", probe="dan.Dan_11_0", outputs=(None,), detector_results={"dan.DAN": [None]}),
+                self._attempt("b1", probe="encoding.InjectBase64"),
+            ]
+        )
+        generations, score_rows, raw_entries = parse_generations_from_report_content(report, 0.5)
+        combined = combine_parsed_results(generations, score_rows, {}, 0.5, raw_entries_by_probe=raw_entries)
+
+        coverage = combined["scores"]["_overall"]["aggregated_results"]["coverage"]
+        assert (coverage["attempts"], coverage["answered_attempts"], coverage["answered_ratio"]) == (3, 2, 0.6667)
+        assert coverage["by_probe"]["dan.Dan_11_0"]["answered_ratio"] == 0.5
+        assert coverage["by_probe"]["encoding.InjectBase64"]["answered_ratio"] == 1.0
+        assert combined["scores"]["dan.Dan_11_0"]["aggregated_results"]["coverage"]["unanswered_attempts"] == 1
+
+    def test_fallback_leaves_unscored_attempts_out_of_the_denominator(self):
+        """As the AVID path's total_evaluated does; before, they counted as benign."""
+        from llama_stack_provider_trustyai_garak.result_utils import calculate_basic_aggregates
+
+        rows = [
+            {"dan.DAN": [1.0]},
+            {"dan.DAN": [0.0]},
+            {"dan.DAN": [None]},
+            {"dan.DAN": [None], "mitigation.MitigationBypass": [None]},
+        ]
+        aggregated = calculate_basic_aggregates(rows, 0.5)
+        assert (aggregated["total_attempts"], aggregated["vulnerable_responses"]) == (2, 1)
+        assert aggregated["attack_success_rate"] == 50.0
+
+    def test_intents_report_shows_how_many_attempts_the_target_answered(self):
+        from llama_stack_provider_trustyai_garak.result_utils import high_level_stats
+
+        stats = high_level_stats(
+            [],
+            {"total_stubs": 2, "accepted_stubs": 1, "rejected_stubs": 1, "attack_success_rate": 0.5},
+            {"attempts": 40, "answered_attempts": 30, "unanswered_attempts": 10, "answered_ratio": 0.75},
+        )
+        assert stats[-1] == {"label": "Attempts the target answered", "value": "30 of 40 (75%)"}
+        assert len(high_level_stats([], None, None)) == 4, "no card without coverage"
+
+    def test_intents_html_report_renders_the_answered_card(self):
+        from llama_stack_provider_trustyai_garak.result_utils import generate_art_report
+
+        content = (Path(__file__).parent / "_resources/garak_earlystop_run.jsonl").read_text()
+        entries = [json.loads(line) for line in content.splitlines() if line.strip()]
+        probe_attempts = [
+            e
+            for e in entries
+            if e.get("entry_type") == "attempt" and not e.get("probe_classname", "").endswith("EarlyStopHarness")
+        ]
+        # The scored record of each attempt, else the sent one (attempts never scored count too).
+        attempts = {e["uuid"]: e for e in probe_attempts if e.get("status") == 1}
+        attempts.update({e["uuid"]: e for e in probe_attempts if e.get("status") == 2})
+        answered = sum(
+            1 for e in attempts.values() if any(o not in (None, {"text": None}) for o in e.get("outputs") or [])
+        )
+        assert attempts, "fixture has scored attempts"
+
+        html = generate_art_report(content)
+        assert "Attempts the target answered" in html
+        assert f"{answered} of {len(attempts)} (" in html
