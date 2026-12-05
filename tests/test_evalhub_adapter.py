@@ -2692,9 +2692,47 @@ class TestTargetDefaultParameters:
         )
         assert gen["max_tokens"] == 128
 
-    def test_model_parameters_must_be_an_object(self, monkeypatch, tmp_path):
+    @pytest.mark.parametrize("value", [["max_tokens", 128], [], "", 0])
+    def test_model_parameters_must_be_an_object(self, monkeypatch, tmp_path, value):
+        """Falsey non-objects too: they must not silently fall back to the defaults."""
         with pytest.raises(ValueError, match="model_parameters must be an object"):
-            self._generator(monkeypatch, tmp_path, {"model_parameters": ["max_tokens", 128]})
+            self._generator(monkeypatch, tmp_path, {"model_parameters": value})
+
+    def test_model_parameters_attr_must_be_an_object(self, monkeypatch, tmp_path):
+        with pytest.raises(ValueError, match="model.parameters must be an object"):
+            self._generator(monkeypatch, tmp_path, {"model_parameters": {"max_tokens": 1}}, model_parameters_attr=[])
+
+    def test_a_preconfigured_generator_gets_the_defaults_it_left_unset(self, monkeypatch, tmp_path):
+        """A job writing its own OpenAICompatible config must not inherit garak's stop list either."""
+        own = {"uri": "http://agent:8000/v1", "model": "m", "max_tokens": 100}
+        _, gen = self._generator(
+            monkeypatch,
+            tmp_path,
+            {
+                "garak_config": {"plugins": {"generators": {"openai": {"OpenAICompatible": own}}}},
+                "model_parameters": {"temperature": 0},
+            },
+        )
+        assert gen["max_tokens"] == 100, "explicit generator settings win"
+        assert (gen["stop"], gen["temperature"], gen["uri"]) == (None, 0, "http://agent:8000/v1")
+
+    def test_a_namespace_level_setting_is_not_overridden(self, monkeypatch, tmp_path):
+        """garak applies plugins.generators.openai.* before the class level, so a class-level
+        default would override the job's namespace-level stop."""
+        config_dict, gen = self._generator(
+            monkeypatch,
+            tmp_path,
+            {
+                "garak_config": {
+                    "plugins": {
+                        "generators": {"openai": {"stop": ["\n\n"], "OpenAICompatible": {"uri": "http://x/v1"}}}
+                    }
+                }
+            },
+        )
+        assert "stop" not in gen
+        assert config_dict["plugins"]["generators"]["openai"]["stop"] == ["\n\n"]
+        assert gen["max_tokens"] == 4096
 
     def test_default_max_tokens_when_no_model_parameters(self, monkeypatch, tmp_path):
         """When neither config.model.parameters nor benchmark_config model_parameters

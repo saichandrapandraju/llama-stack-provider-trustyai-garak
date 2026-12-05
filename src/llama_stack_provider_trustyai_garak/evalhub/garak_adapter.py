@@ -1210,6 +1210,22 @@ class GarakAdapter(FrameworkAdapter):
         """
         return resolve_scan_profile(benchmark_id)
 
+    @staticmethod
+    def _model_parameters(config: JobSpec, benchmark_config: dict) -> dict:
+        """The job's generation settings for the target: ``model.parameters``, else
+        ``parameters.model_parameters``. Missing or empty means none; anything else
+        must be an object."""
+        for source, value in (
+            ("model.parameters", getattr(config.model, "parameters", None)),
+            ("model_parameters", benchmark_config.get("model_parameters")),
+        ):
+            if value is None or value == {}:
+                continue
+            if not isinstance(value, dict):
+                raise ValueError(f"{source} must be an object, got {type(value).__name__}")
+            return value
+        return {}
+
     def _validate_config(self, config: JobSpec) -> None:
         """Validate job configuration."""
         if not config.benchmark_id:
@@ -1279,9 +1295,7 @@ class GarakAdapter(FrameworkAdapter):
                 profile.get("name"),
             )
 
-        model_params = getattr(config.model, "parameters", None) or benchmark_config.get("model_parameters") or {}
-        if not isinstance(model_params, dict):
-            raise ValueError(f"model_parameters must be an object, got {type(model_params).__name__}")
+        model_params = self._model_parameters(config, benchmark_config)
 
         model_type = benchmark_config.get("model_type", DEFAULT_MODEL_TYPE)
         # set generators if not already set by user (because there's a eval-hub config.model for this)
@@ -1303,6 +1317,16 @@ class GarakAdapter(FrameworkAdapter):
                 # stop defaults instead of falling back to garak's (150 tokens, ["#", ";"]).
                 extra_params={**TARGET_DEFAULT_PARAMETERS, **model_params},
             )
+        elif model_type == DEFAULT_MODEL_TYPE:
+            # The job configured the generator itself: fill in what it left unset, so
+            # it doesn't get garak's legacy stop list and token cap either.
+            generators = garak_config.plugins.generators
+            namespace = generators.get("openai")
+            target = namespace.get("OpenAICompatible") if isinstance(namespace, dict) else None
+            if isinstance(target, dict):
+                for key, value in {**TARGET_DEFAULT_PARAMETERS, **model_params}.items():
+                    if key not in target and key not in namespace:
+                        target[key] = value
 
         garak_config.plugins.target_type = model_type
         garak_config.plugins.target_name = config.model.name
