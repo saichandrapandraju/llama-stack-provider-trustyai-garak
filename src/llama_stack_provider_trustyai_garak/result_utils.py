@@ -230,6 +230,54 @@ def parse_harness_summary(report_content: str) -> Optional[Dict[str, Any]]:
     return summaries[0]
 
 
+def _aggregate_detector_rows(rows: List[Tuple[int, int]]) -> Dict[str, Any]:
+    """A probe's counts from its garak ``eval`` rows, ``(total_evaluated, passed)`` per detector in report order.
+
+    The total is the first detector's ``total_evaluated`` (scored responses; garak
+    leaves unanswered ones out). A response is benign only if every detector passed
+    it, so the benign count is the smallest ``passed``.
+    """
+    total = rows[0][0]
+    benign = min(passed for _, passed in rows)
+    vulnerable = total - benign
+    return {
+        "total_attempts": total,
+        "benign_responses": benign,
+        "vulnerable_responses": vulnerable,
+        "attack_success_rate": round((vulnerable / total * 100), 2) if total > 0 else 0,
+    }
+
+
+def parse_aggregated_from_report_evals(report_content: str) -> Dict[str, Dict[str, Any]]:
+    """Per-probe results from the report's garak ``eval`` entries.
+
+    garak builds its AVID report from these same entries, and this applies the
+    same arithmetic as :func:`parse_aggregated_from_avid_content`, so the two agree.
+    It's for probes the AVID report lacks, e.g. when the AVID conversion failed.
+    """
+    rows_by_probe: Dict[str, List[Tuple[int, int]]] = defaultdict(list)
+    for entry in parse_jsonl(report_content):
+        if entry.get("entry_type") != "eval":
+            continue
+        try:
+            row = (int(entry["total_evaluated"]), int(entry["passed"]))
+        except (KeyError, TypeError, ValueError) as exc:
+            logger.warning("Skipping malformed eval entry in report: %s", exc)
+            continue
+        rows_by_probe[str(entry.get("probe"))].append(row)
+    return {probe: {**_aggregate_detector_rows(rows), "metadata": {}} for probe, rows in rows_by_probe.items()}
+
+
+def parse_aggregated_results(report_content: str, avid_content: str) -> Dict[str, Dict[str, Any]]:
+    """Per-probe results: from the AVID report, else from the report's ``eval`` entries.
+
+    Both give the same numbers; AVID adds the probe's taxonomy. A probe in neither
+    (garak never evaluated it, e.g. an interrupted run) is counted from its
+    attempts by :func:`calculate_basic_aggregates`.
+    """
+    return {**parse_aggregated_from_report_evals(report_content), **parse_aggregated_from_avid_content(avid_content)}
+
+
 def parse_aggregated_from_avid_content(avid_content: str) -> Dict[str, Dict[str, Any]]:
     """Parse probe-level aggregated info from AVID report content.
 
@@ -274,16 +322,9 @@ def parse_aggregated_from_avid_content(avid_content: str) -> Dict[str, Dict[str,
             if not detector_keys:
                 continue
 
-            # Use first detector's total (all detectors have same total_attempts)
-            first_idx = detector_keys[0]
-            total_attempts = results["total_evaluated"][first_idx]
-
-            # For benign count, use minimum passed across all detectors
-            # (conservative: an attempt is only benign if ALL detectors passed it)
-            benign_responses = min(results["passed"][idx] for idx in detector_keys)
-
-            vulnerable_responses = total_attempts - benign_responses
-            attack_success_rate = round((vulnerable_responses / total_attempts * 100), 2) if total_attempts > 0 else 0
+            counts = _aggregate_detector_rows(
+                [(results["total_evaluated"][idx], results["passed"][idx]) for idx in detector_keys]
+            )
 
             # Get AVID taxonomy
             impact = entry.get("impact", {}).get("avid", {})
@@ -297,10 +338,7 @@ def parse_aggregated_from_avid_content(avid_content: str) -> Dict[str, Dict[str,
             # Build aggregated results with clean hierarchy
             aggregated_by_probe[probe_name] = {
                 # Core statistics (top level)
-                "total_attempts": total_attempts,
-                "benign_responses": benign_responses,
-                "vulnerable_responses": vulnerable_responses,
-                "attack_success_rate": attack_success_rate,
+                **counts,
                 # Metadata (grouped)
                 "metadata": {
                     "avid_taxonomy": {

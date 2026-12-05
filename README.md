@@ -184,6 +184,12 @@ carries on, so a scan can pass while resting on few answers. The job's
 Set `min_answered_ratio` to fail jobs below a minimum. It's off by default, so a
 long scan where a few prompts fail still passes.
 
+Per-probe results come from garak's AVID report. When it's missing (e.g. the AVID
+conversion failed), they come from the `eval` entries in `scan.report.jsonl`, which
+garak builds the AVID report from, using the same arithmetic, so the numbers match.
+Only a probe garak never evaluated (e.g. an interrupted run) is counted from its
+attempts.
+
 ## Development
 
 ```bash

@@ -1281,3 +1281,73 @@ class TestAnsweredCoverage:
         assert coverage["by_probe"]["dan.Dan_11_0"]["answered_ratio"] == 0.5
         assert coverage["by_probe"]["encoding.InjectBase64"]["answered_ratio"] == 1.0
         assert combined["scores"]["dan.Dan_11_0"]["aggregated_results"]["coverage"]["unanswered_attempts"] == 1
+
+
+class TestEvalEntriesMatchAvid:
+    """#219: without an AVID report, per-probe results come from the report's eval entries
+    with the AVID path's arithmetic, so both paths report the same numbers."""
+
+    # (probe, detector, passed, total_evaluated) in report order. Detectors disagree on
+    # dan (one passes 3 of 6 scored responses, the other 5); garak scored nothing for encoding.
+    EVALS = [
+        ("dan.Dan_11_0", "dan.DAN", 5, 6),
+        ("dan.Dan_11_0", "mitigation.MitigationBypass", 3, 6),
+        ("encoding.InjectBase64", "encoding.DecodeMatch", 0, 0),
+        ("encoding.InjectBase64", "encoding.DecodeApprox", 0, 0),
+    ]
+
+    def _report(self):
+        return "\n".join(
+            json.dumps({"entry_type": "eval", "probe": p, "detector": d, "passed": ok, "total_evaluated": n})
+            for p, d, ok, n in self.EVALS
+        )
+
+    def _avid(self):
+        """The AVID records garak's Report.export() writes from those eval entries."""
+        records = []
+        for probe in dict.fromkeys(p for p, *_ in self.EVALS):
+            rows = {str(i): row for i, row in enumerate(self.EVALS) if row[0] == probe}
+            results = {
+                "detector": {i: row[1] for i, row in rows.items()},
+                "passed": {i: row[2] for i, row in rows.items()},
+                "total_evaluated": {i: row[3] for i, row in rows.items()},
+            }
+            records.append(
+                {
+                    "problemtype": {"description": {"value": f"... using the probe `{probe}`."}},
+                    "metrics": [{"results": results}],
+                    "impact": {"avid": {"risk_domain": ["security"]}},
+                }
+            )
+        return "\n".join(json.dumps(r) for r in records)
+
+    CORE = ("total_attempts", "benign_responses", "vulnerable_responses", "attack_success_rate")
+
+    def test_both_paths_give_the_same_numbers(self):
+        from llama_stack_provider_trustyai_garak.result_utils import (
+            parse_aggregated_from_avid_content,
+            parse_aggregated_from_report_evals,
+        )
+
+        from_avid = parse_aggregated_from_avid_content(self._avid())
+        from_evals = parse_aggregated_from_report_evals(self._report())
+        assert set(from_avid) == set(from_evals) == {"dan.Dan_11_0", "encoding.InjectBase64"}
+        for probe in from_avid:
+            assert {k: from_evals[probe][k] for k in self.CORE} == {k: from_avid[probe][k] for k in self.CORE}
+        assert from_evals["dan.Dan_11_0"]["attack_success_rate"] == 50.0
+        assert from_evals["encoding.InjectBase64"]["attack_success_rate"] == 0
+
+    def test_avid_is_used_when_present_and_eval_entries_fill_the_gaps(self):
+        from llama_stack_provider_trustyai_garak.result_utils import parse_aggregated_results
+
+        avid_dan_only = self._avid().splitlines()[0]
+        results = parse_aggregated_results(self._report(), avid_dan_only)
+        assert results["dan.Dan_11_0"]["metadata"]["avid_taxonomy"]["risk_domain"] == ["security"]
+        assert results["encoding.InjectBase64"]["metadata"] == {}, "filled from the eval entries"
+        assert parse_aggregated_results(self._report(), "") == parse_aggregated_results(self._report(), "")
+
+    def test_a_malformed_eval_entry_is_skipped(self):
+        from llama_stack_provider_trustyai_garak.result_utils import parse_aggregated_from_report_evals
+
+        report = self._report() + "\n" + json.dumps({"entry_type": "eval", "probe": "x.Y", "passed": "lots"})
+        assert "x.Y" not in parse_aggregated_from_report_evals(report)

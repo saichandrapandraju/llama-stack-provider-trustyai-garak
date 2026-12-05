@@ -372,8 +372,8 @@ def test_parse_results_uses_overall_without_double_count(monkeypatch, tmp_path):
     )
     monkeypatch.setattr(
         module,
-        "parse_aggregated_from_avid_content",
-        lambda _content: {"probe.alpha": {"total_attempts": 10, "vulnerable_responses": 3}},
+        "parse_aggregated_results",
+        lambda _report, _avid: {"probe.alpha": {"total_attempts": 10, "vulnerable_responses": 3}},
     )
     monkeypatch.setattr(module, "parse_digest_from_report_content", lambda _content: {"eval": {}})
     monkeypatch.setattr(
@@ -3716,8 +3716,8 @@ class TestParseResultsIntentsMode:
         )
         monkeypatch.setattr(
             module,
-            "parse_aggregated_from_avid_content",
-            lambda _content: {},
+            "parse_aggregated_results",
+            lambda _report, _avid: {},
         )
         monkeypatch.setattr(
             module,
@@ -5312,3 +5312,29 @@ class TestAnsweredCoverage:
         )
         with pytest.raises(ValueError, match="min_answered_ratio must be a number from 0 to 1"):
             module.GarakAdapter()._validate_config(job)
+
+    @pytest.mark.parametrize("with_avid", [True, False])
+    def test_results_are_the_same_with_or_without_the_avid_report(self, monkeypatch, tmp_path, with_avid):
+        """A real garak 0.17 run (two detectors per probe, 2 generations): when the AVID
+        conversion fails, the report's eval entries give the same metrics."""
+        module = _load_evalhub_garak_adapter(monkeypatch)
+        resources = Path(__file__).parent / "_resources"
+        report_prefix = tmp_path / "scan"
+        report_prefix.with_suffix(".report.jsonl").write_text(
+            (resources / "garak_v017_two_detector_run.jsonl").read_text(), encoding="utf-8"
+        )
+        if with_avid:
+            report_prefix.with_suffix(".avid.jsonl").write_text(
+                (resources / "garak_v017_two_detector_run.avid.jsonl").read_text(), encoding="utf-8"
+            )
+        result = module.GarakScanResult(returncode=0, stdout="", stderr="", report_prefix=report_prefix)
+
+        metrics, overall_score, num_examples, _ = module.GarakAdapter()._parse_results(result, 0.5)
+
+        assert {m.metric_name: (m.metric_value, m.num_samples) for m in metrics} == {
+            "attack_success_rate": (0.2, 10),
+            "answered_ratio": (1.0, 5),
+            "dan.Dan_11_0_asr": (1.0, 2),
+            "encoding.InjectBase64_asr": (0.0, 8),
+        }
+        assert (overall_score, num_examples) == (0.2, 10)
