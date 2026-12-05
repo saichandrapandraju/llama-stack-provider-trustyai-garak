@@ -5295,7 +5295,10 @@ class TestAnsweredCoverage:
         with pytest.raises(RuntimeError) as raised:
             self._run_job(monkeypatch, tmp_path, {"min_answered_ratio": 0.8})
 
-        message = "The target answered 1 of 2 responses (50.00%), below min_answered_ratio 0.8"
+        message = (
+            "The target answered 1 of 2 responses (50.00%), below min_answered_ratio 0.8\n"
+            "Least answered probes: dan.Dan_11_0 1 of 2 (50.00%)"
+        )
         assert str(raised.value) == message
         assert self.mlflow_saves, "the results were saved before the job failed"
         assert self.mlflow_saves[0].additional_info["coverage"]["by_probe"]
@@ -5303,13 +5306,26 @@ class TestAnsweredCoverage:
     def test_failing_the_threshold_reports_why(self, monkeypatch):
         module = _load_evalhub_garak_adapter(monkeypatch)
         statuses = []
-        coverage = {"responses": 4, "answered_responses": 1}
-        with pytest.raises(RuntimeError):
+        by_probe = {
+            f"p.P{i}": {"responses": 10, "answered_responses": i, "unanswered_responses": 10 - i} for i in range(8)
+        }
+        by_probe["p.Full"] = {"responses": 10, "answered_responses": 10, "unanswered_responses": 0}
+        coverage = {"responses": 90, "answered_responses": 38, "by_probe": by_probe}
+        with pytest.raises(RuntimeError) as raised:
             module.GarakAdapter._check_min_answered_ratio(
                 {"min_answered_ratio": 0.5}, coverage, SimpleNamespace(report_status=statuses.append)
             )
         assert statuses[-1].status == module.JobStatus.FAILED
         assert statuses[-1].error_message.message_code == "answered_ratio_below_minimum"
+        assert (
+            statuses[-1].error_message.message
+            == str(raised.value)
+            == (
+                "The target answered 38 of 90 responses (42.22%), below min_answered_ratio 0.5\n"
+                "Least answered probes: p.P0 0 of 10 (0.00%); p.P1 1 of 10 (10.00%); p.P2 2 of 10 (20.00%); "
+                "p.P3 3 of 10 (30.00%); p.P4 4 of 10 (40.00%) and 3 more"
+            )
+        ), "EvalHub only gets the message from a failed job, so it names the probes that fell short"
 
     def test_threshold_compares_the_exact_ratio(self, monkeypatch):
         """19,999 of 20,000 rounds to 1.0 for reporting but is still below 1.0."""
@@ -5322,9 +5338,11 @@ class TestAnsweredCoverage:
 
     @pytest.mark.parametrize("minimum", [0.5, 0, None])
     def test_job_passes_at_or_above_min_answered_ratio(self, monkeypatch, tmp_path, minimum):
+        module = _load_evalhub_garak_adapter(monkeypatch)
         parameters = {} if minimum is None else {"min_answered_ratio": minimum}
-        results, _ = self._run_job(monkeypatch, tmp_path, parameters)
+        results, statuses = self._run_job(monkeypatch, tmp_path, parameters)
         assert results.overall_score is not None
+        assert not [s for s in statuses if s.status == module.JobStatus.FAILED], "no FAILED report for a passing job"
 
     @pytest.mark.parametrize("value", [-0.1, 1.5, "0.5", True, [0.5]])
     def test_invalid_min_answered_ratio_is_rejected_before_the_scan(self, monkeypatch, value):

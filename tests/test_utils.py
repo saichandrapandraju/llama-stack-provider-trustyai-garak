@@ -1372,8 +1372,14 @@ class TestEvalEntriesMatchAvid:
     def test_avid_is_used_when_present_and_eval_entries_fill_the_gaps(self):
         from llama_stack_provider_trustyai_garak.result_utils import parse_aggregated_results
 
-        avid_dan_only = self._avid().splitlines()[0]
-        results = parse_aggregated_results(self._report(), avid_dan_only)
+        avid_dan_only = json.loads(self._avid().splitlines()[0])
+        # Different counts from the eval rows, to see which source wins.
+        avid_dan_only["metrics"][0]["results"]["passed"] = {"0": 1, "1": 1}
+        results = parse_aggregated_results(self._report(), json.dumps(avid_dan_only))
+        assert (results["dan.Dan_11_0"]["benign_responses"], results["dan.Dan_11_0"]["attack_success_rate"]) == (
+            1,
+            83.33,
+        ), "AVID's numbers win where both exist"
         assert results["dan.Dan_11_0"]["metadata"]["avid_taxonomy"]["risk_domain"] == ["security"]
         assert results["encoding.InjectBase64"]["metadata"] == {}, "filled from the eval entries"
         assert set(parse_aggregated_results(self._report(), "")) == {"dan.Dan_11_0", "encoding.InjectBase64"}

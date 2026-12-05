@@ -80,6 +80,9 @@ from ..constants import (
 
 logger = logging.getLogger(__name__)
 
+# Probes named in a min_answered_ratio failure message.
+_MAX_PROBES_IN_MESSAGE = 5
+
 
 class GarakAdapter(FrameworkAdapter):
     """Garak red-teaming framework adapter for eval-hub.
@@ -1230,12 +1233,28 @@ class GarakAdapter(FrameworkAdapter):
         answered = coverage["answered_responses"]
         if answered / responses >= minimum:  # the exact ratio; coverage's is rounded
             return
-        # Rounded down, so the share shown is never at or above the minimum it failed.
-        shown = math.floor(answered / responses * 10000) / 100
         error_msg = (
-            f"The target answered {answered} of {responses} responses ({shown:.2f}%), "
+            f"The target answered {answered} of {responses} responses ({cls._pct_floor(answered, responses)}), "
             f"below min_answered_ratio {minimum}"
         )
+        # The per-probe counts also go to OCI/MLflow when configured, but EvalHub only
+        # gets this message from a failed job, so name the probes that fell short.
+        short = sorted(
+            (
+                (probe, counts)
+                for probe, counts in (coverage.get("by_probe") or {}).items()
+                if counts.get("unanswered_responses")
+            ),
+            key=lambda item: item[1]["answered_responses"] / item[1]["responses"],
+        )
+        if short:
+            listed = "; ".join(
+                f"{probe} {c['answered_responses']} of {c['responses']} "
+                f"({cls._pct_floor(c['answered_responses'], c['responses'])})"
+                for probe, c in short[:_MAX_PROBES_IN_MESSAGE]
+            )
+            more = f" and {len(short) - _MAX_PROBES_IN_MESSAGE} more" if len(short) > _MAX_PROBES_IN_MESSAGE else ""
+            error_msg += f"\nLeast answered probes: {listed}{more}"
         callbacks.report_status(
             JobStatusUpdate(
                 status=JobStatus.FAILED,
@@ -1243,6 +1262,11 @@ class GarakAdapter(FrameworkAdapter):
             )
         )
         raise RuntimeError(error_msg)
+
+    @staticmethod
+    def _pct_floor(part: int, whole: int) -> str:
+        """``part / whole`` as a percentage, rounded down so it never shows a minimum it missed."""
+        return f"{math.floor(part / whole * 10000) / 100:.2f}%"
 
     @staticmethod
     def _min_answered_ratio(benchmark_config: dict) -> float | None:
