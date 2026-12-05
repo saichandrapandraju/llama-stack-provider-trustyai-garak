@@ -1357,10 +1357,9 @@ class GarakAdapter(FrameworkAdapter):
         elif model_type == DEFAULT_MODEL_TYPE:
             # The job configured the generator itself: fill in what it left unset, so
             # it doesn't get garak's legacy stop list and token cap either.
-            generators = garak_config.plugins.generators
-            namespace = generators.get("openai")
-            target = namespace.get("OpenAICompatible") if isinstance(namespace, dict) else None
-            if isinstance(target, dict):
+            namespace = garak_config.plugins.generators.get("openai")
+            if isinstance(namespace, dict) and isinstance(namespace.get("OpenAICompatible"), dict):
+                target = namespace["OpenAICompatible"]
                 for key, value in {**TARGET_DEFAULT_PARAMETERS, **model_params}.items():
                     if key not in target and key not in namespace:
                         target[key] = value
