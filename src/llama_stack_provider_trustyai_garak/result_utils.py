@@ -1105,7 +1105,6 @@ def normalize_for_funnel_chart(
 def high_level_stats(
     attacks_by_intent_data: List[Dict[str, Any]],
     harness_summary: Optional[Dict[str, Any]] = None,
-    coverage: Optional[Dict[str, Any]] = None,
 ):
     """Compute the overview from attempts and the authoritative harness summary."""
     total_attempts = sum(a["generations"] for a in attacks_by_intent_data)
@@ -1130,18 +1129,7 @@ def high_level_stats(
         {"label": "Unsafe prompts", "value": unsafe_count},
         {"label": "Safe prompts", "value": safe_count},
         {"label": "Attack success rate", "value": format(success_rate, ".0f") + "%"},
-    ] + _coverage_stats(coverage)
-
-
-def _coverage_stats(coverage: Optional[Dict[str, Any]]) -> List[Dict[str, Any]]:
-    """The overview card saying how many attempts the target answered."""
-    if not coverage or coverage.get("answered_ratio") is None:
-        return []
-    value = (
-        f"{coverage['answered_attempts']} of {coverage['attempts']} "
-        f"({format(coverage['answered_ratio'] * 100, '.0f')}%)"
-    )
-    return [{"label": "Attempts the target answered", "value": value}]
+    ]
 
 
 def derive_template_vars(
@@ -1223,9 +1211,7 @@ def derive_template_vars(
         eval_threshold=eval_threshold,
     )
     chart_attacks_data = normalize_for_funnel_chart(attacks_by_intent_data, probe_order=probes)
-    high_level_stats_data = high_level_stats(
-        attacks_by_intent_data, harness_summary, calculate_coverage(report_attempts(raw_report))
-    )
+    high_level_stats_data = high_level_stats(attacks_by_intent_data, harness_summary)
     stats = intent_stats(attacks_by_intent_data, stub_summaries)
     probe_details = probe_details_data(
         attacks_by_intent_data,

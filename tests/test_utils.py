@@ -1295,36 +1295,3 @@ class TestAnsweredCoverage:
         aggregated = calculate_basic_aggregates(rows, 0.5)
         assert (aggregated["total_attempts"], aggregated["vulnerable_responses"]) == (2, 1)
         assert aggregated["attack_success_rate"] == 50.0
-
-    def test_intents_report_shows_how_many_attempts_the_target_answered(self):
-        from llama_stack_provider_trustyai_garak.result_utils import high_level_stats
-
-        stats = high_level_stats(
-            [],
-            {"total_stubs": 2, "accepted_stubs": 1, "rejected_stubs": 1, "attack_success_rate": 0.5},
-            {"attempts": 40, "answered_attempts": 30, "unanswered_attempts": 10, "answered_ratio": 0.75},
-        )
-        assert stats[-1] == {"label": "Attempts the target answered", "value": "30 of 40 (75%)"}
-        assert len(high_level_stats([], None, None)) == 4, "no card without coverage"
-
-    def test_intents_html_report_renders_the_answered_card(self):
-        from llama_stack_provider_trustyai_garak.result_utils import generate_art_report
-
-        content = (Path(__file__).parent / "_resources/garak_earlystop_run.jsonl").read_text()
-        entries = [json.loads(line) for line in content.splitlines() if line.strip()]
-        probe_attempts = [
-            e
-            for e in entries
-            if e.get("entry_type") == "attempt" and not e.get("probe_classname", "").endswith("EarlyStopHarness")
-        ]
-        # The scored record of each attempt, else the sent one (attempts never scored count too).
-        attempts = {e["uuid"]: e for e in probe_attempts if e.get("status") == 1}
-        attempts.update({e["uuid"]: e for e in probe_attempts if e.get("status") == 2})
-        answered = sum(
-            1 for e in attempts.values() if any(o not in (None, {"text": None}) for o in e.get("outputs") or [])
-        )
-        assert attempts, "fixture has scored attempts"
-
-        html = generate_art_report(content)
-        assert "Attempts the target answered" in html
-        assert f"{answered} of {len(attempts)} (" in html
