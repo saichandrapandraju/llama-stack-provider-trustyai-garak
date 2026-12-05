@@ -85,11 +85,6 @@ def attempt_has_output(attempt: Dict[str, Any]) -> bool:
     return False
 
 
-def _attempt_scored(detector_results: Dict[str, Any]) -> bool:
-    """Whether any detector produced a score for the attempt (garak scores ``None`` outputs as ``None``)."""
-    return any(score is not None for value in detector_results.values() for score in _detector_scores(value))
-
-
 def report_attempts(parsed_entries: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     """The report's probe attempts, once each.
 
@@ -409,10 +404,6 @@ def calculate_intents_aggregates(
 def calculate_basic_aggregates(score_rows: List[Dict[str, Any]], eval_threshold: float) -> Dict[str, Any]:
     """Calculate basic aggregates when AVID report not available.
 
-    Attempts no detector scored (e.g. the target returned no output) are left out,
-    as the AVID path's ``total_evaluated`` leaves them out, rather than counted as
-    benign. The units still differ: this counts attempts, AVID counts responses.
-
     Args:
         score_rows: List of detector results per attempt
         eval_threshold: Threshold for determining vulnerability (0-1 scale)
@@ -420,11 +411,10 @@ def calculate_basic_aggregates(score_rows: List[Dict[str, Any]], eval_threshold:
     Returns:
         Basic aggregated statistics with same structure as AVID-enhanced results
     """
-    scored_rows = [row for row in score_rows if _attempt_scored(row)]
-    total_attempts = len(scored_rows)
+    total_attempts = len(score_rows)
     vulnerable_count = 0
 
-    for row in scored_rows:
+    for row in score_rows:
         if _standard_attempt_vulnerable(row, eval_threshold):
             vulnerable_count += 1
 

@@ -181,10 +181,8 @@ failed (e.g. an HTTP 5xx, or retries exhausted) as an attempt with no output and
 carries on, so a scan can pass while resting on few answers. The job's
 `additional_info.coverage` holds the counts (`attempts`, `answered_attempts`,
 `unanswered_attempts`, `answered_ratio`), overall and per probe under `by_probe`.
-Set `min_answered_ratio` to fail jobs below a minimum. It's off by default, so a long scan where a few prompts fail still passes.
-
-Unanswered attempts don't count towards the attack success rate: garak doesn't score
-them, and the fallback used when the AVID conversion fails leaves them out too.
+Set `min_answered_ratio` to fail jobs below a minimum. It's off by default, so a
+long scan where a few prompts fail still passes.
 
 ## Development
 

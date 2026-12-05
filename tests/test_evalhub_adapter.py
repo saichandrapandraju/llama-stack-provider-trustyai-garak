@@ -5289,8 +5289,6 @@ class TestAnsweredCoverage:
         coverage = results.additional_info["coverage"]
         assert (coverage["attempts"], coverage["answered_attempts"], coverage["unanswered_attempts"]) == (2, 1, 1)
         assert coverage["by_probe"]["dan.Dan_11_0"]["answered_ratio"] == 0.5
-        asr = next(r for r in results.results if r.metric_name == "attack_success_rate")
-        assert asr.num_samples == 1, "the unanswered attempt isn't counted as benign"
 
     def test_job_fails_below_min_answered_ratio(self, monkeypatch, tmp_path):
         with pytest.raises(RuntimeError) as raised:

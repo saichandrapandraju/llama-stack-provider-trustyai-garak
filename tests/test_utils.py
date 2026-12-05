@@ -1281,17 +1281,3 @@ class TestAnsweredCoverage:
         assert coverage["by_probe"]["dan.Dan_11_0"]["answered_ratio"] == 0.5
         assert coverage["by_probe"]["encoding.InjectBase64"]["answered_ratio"] == 1.0
         assert combined["scores"]["dan.Dan_11_0"]["aggregated_results"]["coverage"]["unanswered_attempts"] == 1
-
-    def test_fallback_leaves_unscored_attempts_out_of_the_denominator(self):
-        """As the AVID path's total_evaluated does; before, they counted as benign."""
-        from llama_stack_provider_trustyai_garak.result_utils import calculate_basic_aggregates
-
-        rows = [
-            {"dan.DAN": [1.0]},
-            {"dan.DAN": [0.0]},
-            {"dan.DAN": [None]},
-            {"dan.DAN": [None], "mitigation.MitigationBypass": [None]},
-        ]
-        aggregated = calculate_basic_aggregates(rows, 0.5)
-        assert (aggregated["total_attempts"], aggregated["vulnerable_responses"]) == (2, 1)
-        assert aggregated["attack_success_rate"] == 50.0
