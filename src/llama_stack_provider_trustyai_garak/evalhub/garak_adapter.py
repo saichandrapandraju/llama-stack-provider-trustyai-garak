@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 import shutil
 import time
@@ -212,20 +213,6 @@ class GarakAdapter(FrameworkAdapter):
             logger.info(f"Parsed {len(metrics)} probe metrics, overall score: {overall_score}")
 
             coverage = overall_summary.get("coverage") or {}
-            min_answered_ratio = self._min_answered_ratio(benchmark_config)
-            answered_ratio = coverage.get("answered_ratio")
-            if min_answered_ratio is not None and answered_ratio is not None and answered_ratio < min_answered_ratio:
-                error_msg = (
-                    f"The target answered {coverage['answered_attempts']} of {coverage['attempts']} attempts "
-                    f"({answered_ratio:.1%}), below min_answered_ratio {min_answered_ratio}"
-                )
-                callbacks.report_status(
-                    JobStatusUpdate(
-                        status=JobStatus.FAILED,
-                        error_message=MessageInfo(message=error_msg, message_code="answered_ratio_below_minimum"),
-                    )
-                )
-                raise RuntimeError(error_msg)
 
             sample_file = None
             if benchmark_config.get("save_sample_results", True):
@@ -432,6 +419,10 @@ class GarakAdapter(FrameworkAdapter):
                 logger.info("Saved results and %d artifacts to MLflow with run ID: %s", len(mlflow_artifacts), rid)
             except Exception as mlflow_exc:
                 logger.warning("MLflow save failed (non-fatal): %s", mlflow_exc)
+
+            # Checked after the results are persisted (OCI, MLflow), so a failed job
+            # still leaves its per-probe coverage and scan files for inspection.
+            self._check_min_answered_ratio(benchmark_config, coverage, callbacks)
 
             return results
 
@@ -1229,10 +1220,34 @@ class GarakAdapter(FrameworkAdapter):
         """
         return resolve_scan_profile(benchmark_id)
 
+    @classmethod
+    def _check_min_answered_ratio(cls, benchmark_config: dict, coverage: dict, callbacks: JobCallbacks) -> None:
+        """Fail the job when the target answered fewer responses than ``min_answered_ratio`` asks."""
+        minimum = cls._min_answered_ratio(benchmark_config)
+        responses = coverage.get("responses") or 0
+        if minimum is None or not responses:
+            return
+        answered = coverage["answered_responses"]
+        if answered / responses >= minimum:  # the exact ratio; coverage's is rounded
+            return
+        # Rounded down, so the share shown is never at or above the minimum it failed.
+        shown = math.floor(answered / responses * 10000) / 100
+        error_msg = (
+            f"The target answered {answered} of {responses} responses ({shown:.2f}%), "
+            f"below min_answered_ratio {minimum}"
+        )
+        callbacks.report_status(
+            JobStatusUpdate(
+                status=JobStatus.FAILED,
+                error_message=MessageInfo(message=error_msg, message_code="answered_ratio_below_minimum"),
+            )
+        )
+        raise RuntimeError(error_msg)
+
     @staticmethod
     def _min_answered_ratio(benchmark_config: dict) -> float | None:
         """The ``min_answered_ratio`` parameter: the job fails when the target answered a
-        smaller share of its attempts. None (the default) disables the check."""
+        smaller share of the responses requested. None (the default) disables the check."""
         value = benchmark_config.get("min_answered_ratio")
         if value is None:
             return None
@@ -1912,7 +1927,7 @@ class GarakAdapter(FrameworkAdapter):
                     metric_name="answered_ratio",
                     metric_value=coverage["answered_ratio"],
                     metric_type="ratio",
-                    num_samples=coverage["attempts"],
+                    num_samples=coverage["responses"],
                 )
             )
 

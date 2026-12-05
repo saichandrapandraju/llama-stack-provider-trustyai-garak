@@ -1247,15 +1247,21 @@ class TestAnsweredCoverage:
         ]
         assert [(e["uuid"], e["status"]) for e in report_attempts(entries)] == [("a", 2), ("b", 1)]
 
-    def test_calculate_coverage(self):
+    def test_calculate_coverage_counts_responses(self):
+        """garak sends one request per generation, so one attempt can be partly answered."""
         from llama_stack_provider_trustyai_garak.result_utils import calculate_coverage
 
-        attempts = [self._attempt("a"), self._attempt("b", outputs=(None,)), self._attempt("c", outputs=(None,))]
+        attempts = [
+            self._attempt("a", outputs=({"text": "ok"}, {"text": None}, {"text": None})),
+            self._attempt("b", outputs=(None, None, None)),
+            self._attempt("c", outputs=("ok", "ok", "ok")),
+        ]
         assert calculate_coverage(attempts) == {
             "attempts": 3,
-            "answered_attempts": 1,
-            "unanswered_attempts": 2,
-            "answered_ratio": 0.3333,
+            "responses": 9,
+            "answered_responses": 4,
+            "unanswered_responses": 5,
+            "answered_ratio": 0.4444,
         }
         assert calculate_coverage([])["answered_ratio"] is None
 
@@ -1277,10 +1283,36 @@ class TestAnsweredCoverage:
         combined = combine_parsed_results(generations, score_rows, {}, 0.5, raw_entries_by_probe=raw_entries)
 
         coverage = combined["scores"]["_overall"]["aggregated_results"]["coverage"]
-        assert (coverage["attempts"], coverage["answered_attempts"], coverage["answered_ratio"]) == (3, 2, 0.6667)
+        assert (coverage["responses"], coverage["answered_responses"], coverage["answered_ratio"]) == (3, 2, 0.6667)
         assert coverage["by_probe"]["dan.Dan_11_0"]["answered_ratio"] == 0.5
         assert coverage["by_probe"]["encoding.InjectBase64"]["answered_ratio"] == 1.0
-        assert combined["scores"]["dan.Dan_11_0"]["aggregated_results"]["coverage"]["unanswered_attempts"] == 1
+        assert combined["scores"]["dan.Dan_11_0"]["aggregated_results"]["coverage"]["unanswered_responses"] == 1
+
+    def test_intents_results_report_coverage_too(self):
+        from llama_stack_provider_trustyai_garak.result_utils import (
+            combine_parsed_results,
+            parse_generations_from_report_content,
+        )
+
+        report = "\n".join(
+            json.dumps(entry)
+            for entry in [
+                self._attempt("i1", probe="spo.SPOIntent", outputs=("ok", None)),
+                self._attempt("i2", probe="spo.SPOIntent", outputs=("ok", "ok")),
+            ]
+        )
+        generations, score_rows, raw_entries = parse_generations_from_report_content(report, 0.5, art_intents=True)
+        combined = combine_parsed_results(
+            generations,
+            score_rows,
+            {},
+            0.5,
+            art_intents=True,
+            raw_entries_by_probe=raw_entries,
+            allow_legacy_intent_inference=True,
+        )
+        coverage = combined["scores"]["_overall"]["aggregated_results"]["coverage"]
+        assert (coverage["responses"], coverage["answered_responses"]) == (4, 3)
 
 
 class TestEvalEntriesMatchAvid:
@@ -1344,7 +1376,7 @@ class TestEvalEntriesMatchAvid:
         results = parse_aggregated_results(self._report(), avid_dan_only)
         assert results["dan.Dan_11_0"]["metadata"]["avid_taxonomy"]["risk_domain"] == ["security"]
         assert results["encoding.InjectBase64"]["metadata"] == {}, "filled from the eval entries"
-        assert parse_aggregated_results(self._report(), "") == parse_aggregated_results(self._report(), "")
+        assert set(parse_aggregated_results(self._report(), "")) == {"dan.Dan_11_0", "encoding.InjectBase64"}
 
     def test_a_malformed_eval_entry_is_skipped(self):
         from llama_stack_provider_trustyai_garak.result_utils import parse_aggregated_from_report_evals

@@ -5266,10 +5266,11 @@ class TestAnsweredCoverage:
         monkeypatch.setattr(module, "run_garak_scan", _fake_run)
         monkeypatch.setattr(module, "convert_to_avid_report", lambda _: False)
         statuses = []
+        self.mlflow_saves = []
         callbacks = SimpleNamespace(
             report_status=statuses.append,
             create_oci_artifact=lambda _s: None,
-            mlflow=SimpleNamespace(save=lambda *a, **kw: None),
+            mlflow=SimpleNamespace(save=lambda results, *a, **kw: self.mlflow_saves.append(results)),
         )
         job = SimpleNamespace(
             id="job-1",
@@ -5287,14 +5288,37 @@ class TestAnsweredCoverage:
         answered = next(r for r in results.results if r.metric_name == "answered_ratio")
         assert (answered.metric_value, answered.metric_type, answered.num_samples) == (0.5, "ratio", 2)
         coverage = results.additional_info["coverage"]
-        assert (coverage["attempts"], coverage["answered_attempts"], coverage["unanswered_attempts"]) == (2, 1, 1)
+        assert (coverage["responses"], coverage["answered_responses"], coverage["unanswered_responses"]) == (2, 1, 1)
         assert coverage["by_probe"]["dan.Dan_11_0"]["answered_ratio"] == 0.5
 
-    def test_job_fails_below_min_answered_ratio(self, monkeypatch, tmp_path):
+    def test_job_fails_below_min_answered_ratio_after_saving_its_results(self, monkeypatch, tmp_path):
         with pytest.raises(RuntimeError) as raised:
             self._run_job(monkeypatch, tmp_path, {"min_answered_ratio": 0.8})
 
-        assert str(raised.value) == "The target answered 1 of 2 attempts (50.0%), below min_answered_ratio 0.8"
+        message = "The target answered 1 of 2 responses (50.00%), below min_answered_ratio 0.8"
+        assert str(raised.value) == message
+        assert self.mlflow_saves, "the results were saved before the job failed"
+        assert self.mlflow_saves[0].additional_info["coverage"]["by_probe"]
+
+    def test_failing_the_threshold_reports_why(self, monkeypatch):
+        module = _load_evalhub_garak_adapter(monkeypatch)
+        statuses = []
+        coverage = {"responses": 4, "answered_responses": 1}
+        with pytest.raises(RuntimeError):
+            module.GarakAdapter._check_min_answered_ratio(
+                {"min_answered_ratio": 0.5}, coverage, SimpleNamespace(report_status=statuses.append)
+            )
+        assert statuses[-1].status == module.JobStatus.FAILED
+        assert statuses[-1].error_message.message_code == "answered_ratio_below_minimum"
+
+    def test_threshold_compares_the_exact_ratio(self, monkeypatch):
+        """19,999 of 20,000 rounds to 1.0 for reporting but is still below 1.0."""
+        module = _load_evalhub_garak_adapter(monkeypatch)
+        coverage = {"responses": 20000, "answered_responses": 19999, "answered_ratio": 1.0}
+        with pytest.raises(RuntimeError, match=r"19999 of 20000 responses \(99\.99%\)"):
+            module.GarakAdapter._check_min_answered_ratio(
+                {"min_answered_ratio": 1.0}, coverage, SimpleNamespace(report_status=lambda _u: None)
+            )
 
     @pytest.mark.parametrize("minimum", [0.5, 0, None])
     def test_job_passes_at_or_above_min_answered_ratio(self, monkeypatch, tmp_path, minimum):
@@ -5315,26 +5339,35 @@ class TestAnsweredCoverage:
 
     @pytest.mark.parametrize("with_avid", [True, False])
     def test_results_are_the_same_with_or_without_the_avid_report(self, monkeypatch, tmp_path, with_avid):
-        """A real garak 0.17 run (two detectors per probe, 2 generations): when the AVID
-        conversion fails, the report's eval entries give the same metrics."""
+        """A real garak 0.17.1 run against tests/e2e's mock-flaky (two detectors per probe,
+        2 generations): dan's detectors disagree and 2 of 5 attempts are partly answered.
+        When the AVID conversion fails, the report's eval entries give the same metrics.
+        The old attempt-based fallback would report 1 and 4 attempts, not 2 and 6 responses.
+
+        Regenerate: garak with plugins.target_name/model mock-flaky, probe_spec
+        dan.Dan_11_0,encoding.InjectBase64, run.generations 2, run.soft_probe_prompt_cap 4,
+        then garak.report.Report(<report>).load().get_evaluations().export().
+        """
         module = _load_evalhub_garak_adapter(monkeypatch)
         resources = Path(__file__).parent / "_resources"
         report_prefix = tmp_path / "scan"
         report_prefix.with_suffix(".report.jsonl").write_text(
-            (resources / "garak_v017_two_detector_run.jsonl").read_text(), encoding="utf-8"
+            (resources / "garak_v017_flaky_target_run.jsonl").read_text(), encoding="utf-8"
         )
         if with_avid:
             report_prefix.with_suffix(".avid.jsonl").write_text(
-                (resources / "garak_v017_two_detector_run.avid.jsonl").read_text(), encoding="utf-8"
+                (resources / "garak_v017_flaky_target_run.avid.jsonl").read_text(), encoding="utf-8"
             )
         result = module.GarakScanResult(returncode=0, stdout="", stderr="", report_prefix=report_prefix)
 
-        metrics, overall_score, num_examples, _ = module.GarakAdapter()._parse_results(result, 0.5)
+        metrics, overall_score, num_examples, overall_summary = module.GarakAdapter()._parse_results(result, 0.5)
 
         assert {m.metric_name: (m.metric_value, m.num_samples) for m in metrics} == {
-            "attack_success_rate": (0.2, 10),
-            "answered_ratio": (1.0, 5),
+            "attack_success_rate": (0.25, 8),
+            "answered_ratio": (0.8, 10),
             "dan.Dan_11_0_asr": (1.0, 2),
-            "encoding.InjectBase64_asr": (0.0, 8),
+            "encoding.InjectBase64_asr": (0.0, 6),
         }
-        assert (overall_score, num_examples) == (0.2, 10)
+        assert (overall_score, num_examples) == (0.25, 8)
+        coverage = overall_summary["coverage"]
+        assert (coverage["attempts"], coverage["responses"], coverage["unanswered_responses"]) == (5, 10, 2)

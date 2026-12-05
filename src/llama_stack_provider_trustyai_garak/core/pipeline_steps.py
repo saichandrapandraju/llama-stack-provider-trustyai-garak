@@ -756,5 +756,8 @@ def log_kfp_metrics(
 
     logger.info(
         "Logged KFP metrics: %s",
-        {k: v for k, v in overall.items() if k in ("attack_success_rate", "total_attempts", "tbsa")},
+        {
+            **{k: v for k, v in overall.items() if k in ("attack_success_rate", "total_attempts", "tbsa")},
+            "answered_ratio": answered_ratio,
+        },
     )

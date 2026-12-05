@@ -175,19 +175,20 @@ The adapter reports `EvaluationResult` per probe with:
 
 Overall metrics include TBSA (Tier-Based Security Aggregate) when available.
 
-`answered_ratio` is the share of attempts the target answered: an attempt counts as
-answered when at least one of its outputs isn't empty. garak records a request that
-failed (e.g. an HTTP 5xx, or retries exhausted) as an attempt with no output and
-carries on, so a scan can pass while resting on few answers. The job's
-`additional_info.coverage` holds the counts (`attempts`, `answered_attempts`,
-`unanswered_attempts`, `answered_ratio`), overall and per probe under `by_probe`.
-Set `min_answered_ratio` to fail jobs below a minimum. It's off by default, so a
-long scan where a few prompts fail still passes.
+`answered_ratio` is the share of requested responses the target answered. garak
+sends one request per generation of each attempt and records a request that failed
+(e.g. an HTTP 5xx, or retries exhausted) as a null output, then carries on, so a
+scan can pass while resting on few answers. The job's `additional_info.coverage`
+holds the counts (`attempts`, `responses`, `answered_responses`,
+`unanswered_responses`, `answered_ratio`), overall and per probe under `by_probe`.
+Set `min_answered_ratio` to fail jobs below a minimum; the job fails after its
+results and files are saved, so they can be inspected. It's off by default, so a
+long scan where a few requests fail still passes.
 
 Per-probe results come from garak's AVID report. When it's missing (e.g. the AVID
 conversion failed), they come from the `eval` entries in `scan.report.jsonl`, which
 garak builds the AVID report from, using the same arithmetic, so the numbers match.
-Only a probe garak never evaluated (e.g. an interrupted run) is counted from its
+Only a probe garak didn't evaluate (e.g. one with no detectors) is counted from its
 attempts.
 
 ## Development

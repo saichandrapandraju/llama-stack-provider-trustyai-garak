@@ -128,9 +128,9 @@ def _assert_metrics_contract(result: dict[str, Any], benchmark_id: str) -> None:
     # How much of the scan the target answered (#219): a metric, with the counts in additional_info.
     assert "answered_ratio" in metrics, f"answered_ratio missing: {metrics}"
     coverage = (result.get("additional_info") or {}).get("coverage") or {}
-    assert coverage.get("attempts", 0) > 0, f"coverage counts missing from additional_info: {result}"
+    assert coverage.get("responses", 0) > 0, f"coverage counts missing from additional_info: {result}"
     assert coverage["answered_ratio"] == metrics["answered_ratio"]
-    assert coverage["answered_attempts"] + coverage["unanswered_attempts"] == coverage["attempts"]
+    assert coverage["answered_responses"] + coverage["unanswered_responses"] == coverage["responses"]
 
 
 # --------------------------------------------------------------------------- catalog

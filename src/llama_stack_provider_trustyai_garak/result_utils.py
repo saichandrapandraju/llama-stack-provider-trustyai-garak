@@ -69,20 +69,21 @@ def _standard_attempt_vulnerable(detector_results: Dict[str, Any], eval_threshol
     return any(score is not None and score >= eval_threshold for score in scores)
 
 
-def attempt_has_output(attempt: Dict[str, Any]) -> bool:
-    """Whether a report attempt carries at least one response from the target.
+def _output_answered(output: Any) -> bool:
+    """Whether one output of an attempt is a response from the target.
 
     garak records a failed generation (e.g. an HTTP 500, or retries exhausted) as a
-    ``None`` output: 0.17 writes outputs as message dicts, ``{"text": ...}``, older
+    null output: 0.17 writes outputs as message dicts, ``{"text": ...}``, older
     versions as plain strings.
     """
-    for output in attempt.get("outputs") or []:
-        if isinstance(output, dict):
-            if output.get("text") is not None:
-                return True
-        elif output is not None:
-            return True
-    return False
+    if isinstance(output, dict):
+        return output.get("text") is not None
+    return output is not None
+
+
+def attempt_has_output(attempt: Dict[str, Any]) -> bool:
+    """Whether a report attempt carries at least one response from the target."""
+    return any(_output_answered(output) for output in attempt.get("outputs") or [])
 
 
 def report_attempts(parsed_entries: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
@@ -110,17 +111,21 @@ def report_attempts(parsed_entries: List[Dict[str, Any]]) -> List[Dict[str, Any]
 
 
 def calculate_coverage(attempts: List[Dict[str, Any]]) -> Dict[str, Any]:
-    """How many of ``attempts`` the target answered (at least one output that isn't ``None``).
+    """How many of the responses requested in ``attempts`` the target answered.
 
-    ``answered_ratio`` is None when there are no attempts.
+    Counted per response (one per generation of each attempt), the unit garak scores
+    in: an attempt with 3 generations is 3 requests, and some can fail while others
+    succeed. ``answered_ratio`` is rounded for reporting and None when nothing was
+    requested; compare thresholds against the counts.
     """
-    total = len(attempts)
-    answered = sum(1 for attempt in attempts if attempt_has_output(attempt))
+    outputs = [output for attempt in attempts for output in attempt.get("outputs") or []]
+    answered = sum(1 for output in outputs if _output_answered(output))
     return {
-        "attempts": total,
-        "answered_attempts": answered,
-        "unanswered_attempts": total - answered,
-        "answered_ratio": round(answered / total, 4) if total else None,
+        "attempts": len(attempts),
+        "responses": len(outputs),
+        "answered_responses": answered,
+        "unanswered_responses": len(outputs) - answered,
+        "answered_ratio": round(answered / len(outputs), 4) if outputs else None,
     }
 
 
@@ -233,9 +238,13 @@ def parse_harness_summary(report_content: str) -> Optional[Dict[str, Any]]:
 def _aggregate_detector_rows(rows: List[Tuple[int, int]]) -> Dict[str, Any]:
     """A probe's counts from its garak ``eval`` rows, ``(total_evaluated, passed)`` per detector in report order.
 
+    This is the AVID path's long-standing arithmetic, kept as is so both paths agree.
     The total is the first detector's ``total_evaluated`` (scored responses; garak
-    leaves unanswered ones out). A response is benign only if every detector passed
-    it, so the benign count is the smallest ``passed``.
+    leaves unanswered ones out), and the benign count is the smallest ``passed``.
+    That is an approximation: the responses every detector passed can be fewer than
+    the smallest ``passed`` (when detectors flag different responses), so
+    ``vulnerable_responses`` can undercount; and a later detector that scored
+    other responses than the first isn't reflected in the total.
     """
     total = rows[0][0]
     benign = min(passed for _, passed in rows)
@@ -272,7 +281,7 @@ def parse_aggregated_results(report_content: str, avid_content: str) -> Dict[str
     """Per-probe results: from the AVID report, else from the report's ``eval`` entries.
 
     Both give the same numbers; AVID adds the probe's taxonomy. A probe in neither
-    (garak never evaluated it, e.g. an interrupted run) is counted from its
+    (garak didn't evaluate it, e.g. it had no detectors) is counted from its
     attempts by :func:`calculate_basic_aggregates`.
     """
     return {**parse_aggregated_from_report_evals(report_content), **parse_aggregated_from_avid_content(avid_content)}
