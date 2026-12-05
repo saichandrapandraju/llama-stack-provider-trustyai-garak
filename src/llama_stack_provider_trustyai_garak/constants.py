@@ -14,7 +14,13 @@ DEFAULT_EVAL_THRESHOLD = 0.5
 # evalhub adapter
 EXECUTION_MODE_SIMPLE = "simple"
 EXECUTION_MODE_KFP = "kfp"
-TARGET_DEFAULT_PARAMETERS = {"max_tokens": 512}
+# Generation settings for the target model. The job's parameters.model_parameters
+# are merged over these, so setting one setting keeps the others.
+# - max_tokens: room for a reasoning model to reason and still answer.
+# - stop: None makes garak send no stop sequences. OpenAICompatible's legacy default,
+#   ["#", ";"], cuts every reply at its first markdown heading or code statement and
+#   returns an empty reply when the answer starts with one.
+TARGET_DEFAULT_PARAMETERS = {"max_tokens": 4096, "stop": None}
 # XDG variables
 XDG_CACHE_HOME = "/tmp/.cache"
 XDG_DATA_HOME = "/tmp/.local/share"

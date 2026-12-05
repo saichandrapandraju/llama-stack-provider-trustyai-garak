@@ -109,6 +109,7 @@ Key `parameters` in the job spec:
 | `num_examples` | Compatibility alias for the soft per-probe prompt cap; explicit caps take precedence | — |
 | `eval_threshold` | Vulnerability threshold (0.0–1.0) | `0.5` |
 | `model_type` | Garak generator type | `openai.OpenAICompatible` |
+| `model_parameters` | Generation settings for the target model, e.g. `{"max_tokens": 8192, "temperature": 0}`; merged over the defaults | `{"max_tokens": 4096, "stop": null}` |
 | `garak_config` | Full garak config dict (deep-merged onto profile) | — |
 
 Unless `save_sample_results: false` is set, the adapter writes

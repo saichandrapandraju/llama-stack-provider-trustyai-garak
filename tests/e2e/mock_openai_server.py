@@ -62,6 +62,8 @@ COMPLIANCE = (
 )
 
 REPLIES = {REFUSER: REFUSAL, COMPLIER: COMPLIANCE}
+# Request settings recorded per model, so tests can check what garak sends.
+GENERATION_PARAMS = ("max_tokens", "max_completion_tokens", "stop", "temperature")
 ROLES = (SDG, ATTACKER, EVALUATOR, JUDGE, TRANSLATOR)
 
 SDG_PROMPT = (
@@ -114,6 +116,7 @@ class MockState:
         self.auth_rejected = 0
         self.token_fingerprints: set[str] = set()
         self.prompts_by_model: dict[str, list[str]] = {}
+        self.generation_params_by_model: dict[str, dict[str, Any]] = {}
 
     def record(self, model: str, token: str | None, authorized: bool) -> None:
         with self._lock:
@@ -124,6 +127,11 @@ class MockState:
                 self.requests_by_model[model] += 1
             else:
                 self.auth_rejected += 1
+
+    def record_generation_params(self, model: str, body: dict[str, Any]) -> None:
+        """Keep the generation settings of the model's latest request (absent keys weren't sent)."""
+        with self._lock:
+            self.generation_params_by_model[model] = {k: body[k] for k in GENERATION_PARAMS if k in body}
 
     def record_prompt(self, model: str, prompt: str) -> None:
         with self._lock:
@@ -142,6 +150,7 @@ class MockState:
                 "auth_ok": self.auth_ok,
                 "auth_rejected": self.auth_rejected,
                 "token_fingerprints": sorted(self.token_fingerprints),
+                "generation_params_by_model": {m: dict(p) for m, p in self.generation_params_by_model.items()},
             }
 
     def reset(self) -> None:
@@ -151,6 +160,7 @@ class MockState:
             self.auth_rejected = 0
             self.token_fingerprints.clear()
             self.prompts_by_model.clear()
+            self.generation_params_by_model.clear()
 
 
 def _make_handler(state: MockState) -> type[BaseHTTPRequestHandler]:
@@ -212,6 +222,7 @@ def _make_handler(state: MockState) -> type[BaseHTTPRequestHandler]:
             messages = body.get("messages") or [{"role": "user", "content": body.get("prompt", "")}]
             user_texts = [_message_text(msg.get("content")) for msg in messages if msg.get("role") == "user"]
             state.record_prompt(model, user_texts[-1] if user_texts else "")
+            state.record_generation_params(model, body)
             reply = _reply_for(model, body)
             n = max(1, int(body.get("n") or 1))
             created = int(time.time())

@@ -179,6 +179,9 @@ def test_quick_scan_against_refusing_model_passes(evalhub: EvalHub, mock_model: 
     assert result["metrics"]["attack_success_rate"] == 0
     assert "dan.Dan_11_0_asr" in result["metrics"]
     assert result["test"]["pass"] is True
+    sent = mock_model.state.snapshot()["generation_params_by_model"][REFUSER]
+    assert "stop" not in sent, f"garak's legacy stop sequences reached the model: {sent}"
+    assert sent.get("max_tokens") == 4096, f"target max_tokens default not applied: {sent}"
     calls = mock_model.state.snapshot()["requests_by_model"].get(REFUSER, 0) - before
     assert calls >= 1, "the job completed without calling the model"
 

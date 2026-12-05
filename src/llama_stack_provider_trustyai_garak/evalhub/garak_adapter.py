@@ -1279,10 +1279,9 @@ class GarakAdapter(FrameworkAdapter):
                 profile.get("name"),
             )
 
-        if hasattr(config.model, "parameters"):
-            model_params = config.model.parameters
-        else:
-            model_params = benchmark_config.get("model_parameters")
+        model_params = getattr(config.model, "parameters", None) or benchmark_config.get("model_parameters") or {}
+        if not isinstance(model_params, dict):
+            raise ValueError(f"model_parameters must be an object, got {type(model_params).__name__}")
 
         model_type = benchmark_config.get("model_type", DEFAULT_MODEL_TYPE)
         # set generators if not already set by user (because there's a eval-hub config.model for this)
@@ -1300,7 +1299,9 @@ class GarakAdapter(FrameworkAdapter):
                 model_endpoint=raw_model_url.strip().rstrip("/"),
                 model_name=config.model.name,
                 api_key=api_key,
-                extra_params=model_params or TARGET_DEFAULT_PARAMETERS,
+                # Merged, so a job setting e.g. temperature keeps the max_tokens and
+                # stop defaults instead of falling back to garak's (150 tokens, ["#", ";"]).
+                extra_params={**TARGET_DEFAULT_PARAMETERS, **model_params},
             )
 
         garak_config.plugins.target_type = model_type

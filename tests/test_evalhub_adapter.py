@@ -2656,7 +2656,45 @@ class TestBuildConfigIntentsOverrides:
 
 
 class TestTargetDefaultParameters:
-    """Tests for TARGET_DEFAULT_PARAMETERS fallback (max_tokens=512)."""
+    """The target generator's defaults: max_tokens 4096 and no stop sequences,
+    with the job's model_parameters merged over them."""
+
+    def _generator(self, monkeypatch, tmp_path, parameters, model_parameters_attr=None):
+        module = _load_evalhub_garak_adapter(monkeypatch)
+        monkeypatch.setenv("GARAK_SCAN_DIR", str(tmp_path))
+        model = SimpleNamespace(url="http://model:8000", name="my-llm")
+        if model_parameters_attr is not None:
+            model.parameters = model_parameters_attr
+        job = SimpleNamespace(
+            id="job", benchmark_id="trustyai_garak::quick", benchmark_index=0, model=model, parameters=parameters
+        )
+        config_dict, _, _ = module.GarakAdapter()._build_config_from_spec(job, tmp_path / "scan")
+        return config_dict, config_dict["plugins"]["generators"]["openai"]["OpenAICompatible"]
+
+    def test_defaults_send_no_stop_sequences(self, monkeypatch, tmp_path):
+        """garak's OpenAICompatible default stop ["#", ";"] cut every reply; None makes garak send none."""
+        config_dict, gen = self._generator(monkeypatch, tmp_path, {})
+        assert (gen["max_tokens"], gen["stop"]) == (4096, None)
+        assert '"stop": null' in json.dumps(config_dict), "the null must reach garak's config.json"
+
+    def test_model_parameters_merge_over_the_defaults(self, monkeypatch, tmp_path):
+        """Before, setting any model parameter dropped max_tokens to garak's 150 and kept ["#", ";"]."""
+        _, gen = self._generator(monkeypatch, tmp_path, {"model_parameters": {"temperature": 0}})
+        assert (gen["temperature"], gen["max_tokens"], gen["stop"]) == (0, 4096, None)
+
+    def test_a_job_can_still_set_stop(self, monkeypatch, tmp_path):
+        _, gen = self._generator(monkeypatch, tmp_path, {"model_parameters": {"stop": ["\n\n"], "max_tokens": 256}})
+        assert (gen["stop"], gen["max_tokens"]) == (["\n\n"], 256)
+
+    def test_empty_model_parameters_attr_falls_back_to_the_job_parameters(self, monkeypatch, tmp_path):
+        _, gen = self._generator(
+            monkeypatch, tmp_path, {"model_parameters": {"max_tokens": 128}}, model_parameters_attr={}
+        )
+        assert gen["max_tokens"] == 128
+
+    def test_model_parameters_must_be_an_object(self, monkeypatch, tmp_path):
+        with pytest.raises(ValueError, match="model_parameters must be an object"):
+            self._generator(monkeypatch, tmp_path, {"model_parameters": ["max_tokens", 128]})
 
     def test_default_max_tokens_when_no_model_parameters(self, monkeypatch, tmp_path):
         """When neither config.model.parameters nor benchmark_config model_parameters
@@ -2678,10 +2716,10 @@ class TestTargetDefaultParameters:
         config_dict, _, _ = adapter._build_config_from_spec(job, report_prefix)
 
         gen = config_dict["plugins"]["generators"]["openai"]["OpenAICompatible"]
-        assert gen["max_tokens"] == 512
+        assert gen["max_tokens"] == 4096
 
     def test_explicit_model_parameters_not_overwritten(self, monkeypatch, tmp_path):
-        """When config.model.parameters is set, those values are used as-is."""
+        """When config.model.parameters is set, its values win over the defaults."""
         module = _load_evalhub_garak_adapter(monkeypatch)
         adapter = module.GarakAdapter()
         monkeypatch.setenv("GARAK_SCAN_DIR", str(tmp_path))
@@ -2727,7 +2765,8 @@ class TestTargetDefaultParameters:
 
         gen = config_dict["plugins"]["generators"]["openai"]["OpenAICompatible"]
         assert gen["max_tokens"] == 256
-        assert "temperature" not in gen
+        assert "temperature" not in gen, "garak's own temperature default applies"
+        assert gen["stop"] is None
 
 
 class TestTranslationLangproviders:
