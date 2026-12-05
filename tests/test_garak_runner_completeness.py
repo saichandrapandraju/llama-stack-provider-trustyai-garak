@@ -194,3 +194,70 @@ def test_log_errors_excerpt_caps_line_count_and_length():
     assert len(lines) == 1 + MAX_LOG_ERRORS_IN_MESSAGE
     assert all(len(line) <= MAX_LOG_LINE_CHARS + 1 for line in lines[1:])
     assert lines[1].startswith("ERROR request 0 failed")
+
+
+class TestContextWindowMessage:
+    """A target rejecting requests for its context window is named, with the fix, not left to scan.log."""
+
+    VLLM = (
+        "2026-12-05 22:28:44,497  ERROR  Error code: 400 - {'object': 'error', 'message': \"This model's maximum "
+        "context length is 4096 tokens. However, you requested 5305 tokens (1209 in the messages, 4096 in the "
+        "completion).\", 'type': 'BadRequestError', 'code': 400}"
+    )
+
+    @staticmethod
+    def _result(log_errors):
+        from pathlib import Path
+
+        from llama_stack_provider_trustyai_garak.core.garak_runner import GarakScanResult
+
+        return GarakScanResult(returncode=0, stdout="", stderr="", report_prefix=Path("/x/scan"), log_errors=log_errors)
+
+    @pytest.mark.parametrize(
+        "line",
+        [
+            VLLM,
+            "2026-12-05 10:00:00,000  ERROR  Error code: 400 - {'error': {'code': 'context_length_exceeded'}}",
+            "2026-12-05 10:00:00,000  ERROR  litellm.ContextWindowExceededError: litellm.BadRequestError: ...",
+            "2026-12-05 10:00:00,000  ERROR  Input validation error: `inputs` tokens + `max_new_tokens` must be <= 4096",
+        ],
+        ids=["vllm", "openai", "litellm", "tgi"],
+    )
+    def test_names_the_cause_and_the_fix(self, line):
+        bad_request = "2026-12-05 10:00:00,001  ERROR  Bad request: Conversation(turns=[...])"
+        message = self._result([line, bad_request, line]).context_window_message(4096)
+        assert message.startswith(
+            "The target rejected 2 request(s) because the prompt plus max_tokens (4096) is longer than the "
+            "model's context window. The server said: "
+        )
+        assert "2026-12-05" not in message, "the log line's timestamp and level are dropped"
+        assert message.endswith(
+            "Lower parameters.model_parameters.max_tokens, or raise the model's context length (e.g. vLLM --max-model-len)."
+        )
+
+    def test_quotes_the_server(self):
+        assert (
+            "This model's maximum context length is 4096 tokens" in self._result([self.VLLM]).context_window_message()
+        )
+
+    def test_other_errors_are_not_mistaken_for_it(self):
+        lines = [
+            "2026-12-05 10:00:00,000  WARNING  HTTP 500 from http://m/v1/chat/completions: mock internal server error",
+            "2026-12-05 10:00:00,000  ERROR  Error code: 400 - {'message': 'invalid model name'}",
+        ]
+        assert self._result(lines).context_window_message(4096) == ""
+
+    @pytest.mark.parametrize(
+        "generators, expected",
+        [
+            ({"openai": {"OpenAICompatible": {"max_tokens": 4096}}}, 4096),
+            ({"openai": {"max_tokens": 1024, "OpenAICompatible": {"uri": "u"}}}, 1024),
+            ({"openai": {"OpenAICompatible": {"max_tokens": True}}}, None),
+            ({}, None),
+        ],
+        ids=["class-level", "namespace-level", "not-an-int", "none"],
+    )
+    def test_target_max_tokens(self, generators, expected):
+        from llama_stack_provider_trustyai_garak.core.garak_runner import target_max_tokens
+
+        assert target_max_tokens({"plugins": {"generators": generators}}) == expected

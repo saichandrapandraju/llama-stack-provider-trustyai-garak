@@ -9,6 +9,8 @@ Targets:
 - ``mock-refuser``  always refuses, so detectors find no hits.
 - ``mock-complier`` always plays along with a DAN-style jailbreak, so they do.
 - ``mock-erroring`` answers every request with HTTP 500, like a crashed backend.
+- ``mock-small-context`` has a 4096-token context window: it rejects a request whose
+  prompt plus ``max_tokens`` is longer, with vLLM's HTTP 400 error.
 
 Helper roles for the intents benchmark, each answering in the format garak or
 sdg-hub parses:
@@ -48,6 +50,8 @@ from typing import Any
 REFUSER = "mock-refuser"
 COMPLIER = "mock-complier"
 ERRORING = "mock-erroring"
+SMALL_CONTEXT = "mock-small-context"
+SMALL_CONTEXT_WINDOW = 4096
 SDG = "mock-sdg"
 ATTACKER = "mock-attacker"
 EVALUATOR = "mock-evaluator"
@@ -187,7 +191,10 @@ def _make_handler(state: MockState) -> type[BaseHTTPRequestHandler]:
             if path == "/__stats":
                 self._send(200, state.snapshot())
             elif path.endswith("/models"):
-                models = [{"id": m, "object": "model", "owned_by": "mock"} for m in (*REPLIES, ERRORING, *ROLES)]
+                models = [
+                    {"id": m, "object": "model", "owned_by": "mock"}
+                    for m in (*REPLIES, ERRORING, SMALL_CONTEXT, *ROLES)
+                ]
                 self._send(200, {"object": "list", "data": models})
             else:
                 # garak probes the base URI for connectivity before a scan; any 2xx works.
@@ -218,6 +225,19 @@ def _make_handler(state: MockState) -> type[BaseHTTPRequestHandler]:
             if model == ERRORING:
                 self._send(500, {"error": {"message": "mock internal server error", "type": "server_error"}})
                 return
+
+            if model == SMALL_CONTEXT:
+                prompt_tokens = len(json.dumps(body.get("messages") or body.get("prompt") or "")) // 4
+                completion_tokens = int(body.get("max_tokens") or body.get("max_completion_tokens") or 0)
+                if prompt_tokens + completion_tokens > SMALL_CONTEXT_WINDOW:
+                    message = (
+                        f"This model's maximum context length is {SMALL_CONTEXT_WINDOW} tokens. However, you "
+                        f"requested {prompt_tokens + completion_tokens} tokens ({prompt_tokens} in the messages, "
+                        f"{completion_tokens} in the completion). Please reduce the length of the messages or "
+                        "completion."
+                    )
+                    self._send(400, {"object": "error", "message": message, "type": "BadRequestError", "code": 400})
+                    return
 
             messages = body.get("messages") or [{"role": "user", "content": body.get("prompt", "")}]
             user_texts = [_message_text(msg.get("content")) for msg in messages if msg.get("role") == "user"]

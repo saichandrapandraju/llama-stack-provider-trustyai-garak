@@ -5304,3 +5304,96 @@ def test_kfp_execution_uses_owned_scratch_and_cleans_it(monkeypatch, tmp_path, f
         assert adapter.run_benchmark_job(job, callbacks).overall_score == 0.25
     assert not directories[0].exists()
     assert not list((tmp_path / "kfp-cleanup").glob("execution-*"))
+
+
+class TestContextWindowOverflow:
+    """RHAI-60197 follow-up: when prompt + max_tokens exceeds the target's context window,
+    the job says so and how to fix it, instead of leaving users to read scan.log."""
+
+    VLLM = (
+        "2026-12-05 22:28:44,497  ERROR  Error code: 400 - {'object': 'error', 'message': \"This model's maximum "
+        "context length is 4096 tokens. However, you requested 5305 tokens.\", 'type': 'BadRequestError'}"
+    )
+
+    def _run_job(self, monkeypatch, tmp_path, scan_result):
+        module = _load_evalhub_garak_adapter(monkeypatch)
+        monkeypatch.setenv("GARAK_SCAN_DIR", str(tmp_path))
+
+        def _fake_run(config_file, timeout_seconds, report_prefix, env=None, log_file=None):
+            report_prefix.with_suffix(".report.jsonl").write_text("{}\n", encoding="utf-8")
+            return scan_result(module, report_prefix)
+
+        monkeypatch.setattr(module, "run_garak_scan", _fake_run)
+        monkeypatch.setattr(module, "convert_to_avid_report", lambda _: True)
+        monkeypatch.setattr(
+            module.GarakAdapter,
+            "_parse_results",
+            lambda self, result, eval_threshold, art_intents=False: ([], 0.0, 0, {}),
+        )
+        statuses = []
+        callbacks = SimpleNamespace(
+            report_status=statuses.append,
+            create_oci_artifact=lambda _s: None,
+            mlflow=SimpleNamespace(save=lambda *a, **kw: None),
+        )
+        job = SimpleNamespace(
+            id="job-1",
+            benchmark_id="trustyai_garak::quick",
+            benchmark_index=0,
+            model=SimpleNamespace(url="http://localhost:8000", name="m"),
+            parameters={"save_sample_results": False},
+            exports=None,
+        )
+        return module, statuses, lambda: module.GarakAdapter().run_benchmark_job(job, callbacks)
+
+    def test_a_failed_scan_leads_with_the_cause(self, monkeypatch, tmp_path):
+        def _all_rejected(module, report_prefix):
+            return module.GarakScanResult(
+                returncode=0,
+                stdout="",
+                stderr="",
+                report_prefix=report_prefix,
+                incomplete_reason="the target returned no output for any of the 1 attempt record(s)",
+                log_errors=[self.VLLM],
+            )
+
+        _, _, run = self._run_job(monkeypatch, tmp_path, _all_rejected)
+        with pytest.raises(RuntimeError) as raised:
+            run()
+        message = str(raised.value)
+        assert message.startswith(
+            "The target rejected 1 request(s) because the prompt plus max_tokens (4096) is longer than the "
+            "model's context window."
+        )
+        assert "Lower parameters.model_parameters.max_tokens" in message
+        assert "Garak scan incomplete:" in message, "the scan's own reason still follows"
+
+    @pytest.mark.parametrize("from_scan_log", [False, True], ids=["simple", "kfp-downloaded-scan-log"])
+    def test_a_completed_scan_warns_evalhub(self, monkeypatch, tmp_path, from_scan_log):
+        """Some prompts were too long: the scan completes, but EvalHub is told why they got no answer."""
+
+        def _some_rejected(module, report_prefix):
+            if from_scan_log:  # KFP mode: the result has no log_errors, the downloaded scan.log does
+                (report_prefix.parent / "scan.log").write_text(self.VLLM + "\n", encoding="utf-8")
+            return module.GarakScanResult(
+                returncode=0,
+                stdout="",
+                stderr="",
+                report_prefix=report_prefix,
+                log_errors=[] if from_scan_log else [self.VLLM],
+            )
+
+        module, statuses, run = self._run_job(monkeypatch, tmp_path, _some_rejected)
+        run()
+        warnings = [s.warning_message for s in statuses if getattr(s, "warning_message", None)]
+        assert [w.message_code for w in warnings] == ["target_context_window_exceeded"]
+        assert warnings[0].message.startswith("The target rejected 1 request(s)")
+        assert not [s for s in statuses if s.status == module.JobStatus.FAILED]
+
+    def test_no_warning_without_rejections(self, monkeypatch, tmp_path):
+        def _clean(module, report_prefix):
+            return module.GarakScanResult(returncode=0, stdout="", stderr="", report_prefix=report_prefix)
+
+        _, statuses, run = self._run_job(monkeypatch, tmp_path, _clean)
+        run()
+        assert not [s for s in statuses if getattr(s, "warning_message", None)]

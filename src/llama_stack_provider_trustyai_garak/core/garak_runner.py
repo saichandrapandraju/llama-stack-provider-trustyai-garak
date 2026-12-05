@@ -22,6 +22,13 @@ _STDERR_WARNING_PATTERN = re.compile(
 _SCAN_LOG_ISSUE_PATTERN = re.compile(
     r"^\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2},\d+\s+(ERROR|WARNING)\s+(.+)$",
 )
+# How servers reject a request whose prompt plus max_tokens is longer than the model's
+# context window: vLLM and OpenAI ("maximum context length", context_length_exceeded),
+# LiteLLM (ContextWindowExceededError) and TGI ("`max_new_tokens` must be <=").
+_CONTEXT_WINDOW_ERROR = re.compile(
+    r"maximum context length|context_length_exceeded|ContextWindowExceededError|max_new_tokens`? must be <=",
+    re.IGNORECASE,
+)
 
 # Caps for garak output copied into failure messages (stderr, scan.log lines).
 MAX_STDERR_CHARS = 500
@@ -50,6 +57,25 @@ class GarakScanResult:
     def success(self) -> bool:
         """Check if the scan completed successfully."""
         return self.returncode == 0 and not self.timed_out and self.incomplete_reason is None
+
+    def context_window_message(self, max_tokens: int | None = None) -> str:
+        """Why the target rejected requests, when it was for exceeding its context window; else "".
+
+        garak records such a request (an HTTP 400) as an empty output and logs the
+        server's error, so without this the cause is buried in scan.log.
+        """
+        rejections = [line for line in self.log_errors if _CONTEXT_WINDOW_ERROR.search(line)]
+        if not rejections:
+            return ""
+        match = _SCAN_LOG_ISSUE_PATTERN.match(rejections[0])
+        detail = match.group(2) if match else rejections[0]
+        sent = f" ({max_tokens})" if max_tokens else ""
+        return (
+            f"The target rejected {len(rejections)} request(s) because the prompt plus max_tokens{sent} "
+            f"is longer than the model's context window. The server said: {_shorten(detail, MAX_LOG_LINE_CHARS)}\n"
+            "Lower parameters.model_parameters.max_tokens, or raise the model's context length "
+            "(e.g. vLLM --max-model-len)."
+        )
 
     def log_errors_excerpt(self) -> str:
         """The scan.log ERROR/WARNING lines to append to a failure message, capped.
@@ -169,8 +195,17 @@ def _has_output(attempt: dict) -> bool:
     return False
 
 
-def _extract_scan_log_issues(log_file: Path) -> list[str]:
-    """Extract ERROR/WARNING lines from garak's scan.log and log them.
+def target_max_tokens(garak_config: dict) -> int | None:
+    """The ``max_tokens`` the garak config sends to an OpenAI-compatible target, if set."""
+    generators = (garak_config.get("plugins") or {}).get("generators") or {}
+    namespace = generators.get("openai") or {}
+    target = namespace.get("OpenAICompatible") or {} if isinstance(namespace, dict) else {}
+    value = target.get("max_tokens", namespace.get("max_tokens")) if isinstance(target, dict) else None
+    return value if isinstance(value, int) and not isinstance(value, bool) else None
+
+
+def _extract_scan_log_issues(log_file: Path, log: bool = True) -> list[str]:
+    """Extract ERROR/WARNING lines from garak's scan.log, and log them unless ``log`` is False.
 
     Garak writes its internal log to scan.log via GARAK_LOG_FILE but never
     outputs these to stdout/stderr. This function surfaces them so they
@@ -185,8 +220,9 @@ def _extract_scan_log_issues(log_file: Path) -> list[str]:
                 m = _SCAN_LOG_ISSUE_PATTERN.match(line.rstrip())
                 if m:
                     level_str, message = m.group(1), m.group(2)
-                    log_level = logging.ERROR if level_str == "ERROR" else logging.WARNING
-                    logger.log(log_level, "garak[scan.log] %s", message)
+                    if log:
+                        log_level = logging.ERROR if level_str == "ERROR" else logging.WARNING
+                        logger.log(log_level, "garak[scan.log] %s", message)
                     issues.append(line.rstrip())
     except OSError as exc:
         logger.warning("Could not read scan.log: %s", exc)

@@ -1013,3 +1013,26 @@ class TestSetupAndRunGarakLogErrors:
         config = json.dumps({"plugins": {"probes": []}, "reporting": {}})
         with pytest.raises(GarakError, match="scan.log errors"):
             setup_and_run_garak(config, None, scan_dir, 300)
+
+
+@patch("llama_stack_provider_trustyai_garak.core.garak_runner.run_garak_scan")
+def test_setup_and_run_garak_leads_with_a_context_window_overflow(mock_scan, tmp_path):
+    """The KFP scan step's error (and pod log) names the cause too."""
+    from llama_stack_provider_trustyai_garak.core.garak_runner import GarakScanResult
+
+    mock_scan.return_value = GarakScanResult(
+        returncode=0,
+        stdout="",
+        stderr="",
+        report_prefix=tmp_path / "scan",
+        incomplete_reason="the target returned no output for any of the 1 attempt record(s)",
+        log_errors=[
+            "2026-12-05 10:00:00,000  ERROR  Error code: 400 - This model's maximum context length is 4096 tokens"
+        ],
+    )
+    config = {"plugins": {"generators": {"openai": {"OpenAICompatible": {"max_tokens": 4096}}}}}
+    with pytest.raises(GarakError) as raised:
+        setup_and_run_garak(json.dumps(config), None, tmp_path, 60)
+    assert str(raised.value).startswith(
+        "The target rejected 1 request(s) because the prompt plus max_tokens (4096) is longer than"
+    )

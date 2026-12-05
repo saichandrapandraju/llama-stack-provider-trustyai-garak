@@ -24,6 +24,7 @@ import logging
 import os
 import shutil
 import time
+from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
 from tempfile import mkdtemp
@@ -52,7 +53,14 @@ from ..core.config_resolution import (
     resolve_scan_profile,
     resolve_timeout_seconds,
 )
-from ..core.garak_runner import MAX_STDERR_CHARS, convert_to_avid_report, GarakScanResult, run_garak_scan
+from ..core.garak_runner import (
+    MAX_STDERR_CHARS,
+    GarakScanResult,
+    _extract_scan_log_issues,
+    convert_to_avid_report,
+    run_garak_scan,
+    target_max_tokens,
+)
 from ..garak_command_config import GarakCommandConfig
 from ..result_utils import (
     combine_parsed_results,
@@ -188,6 +196,10 @@ class GarakAdapter(FrameworkAdapter):
                 else:
                     error_msg = "Unknown error"
                 error_msg += result.log_errors_excerpt()
+                # Lead with the cause when the target rejected requests for its context window.
+                context_window = result.context_window_message(target_max_tokens(garak_config_dict))
+                if context_window:
+                    error_msg = f"{context_window}\n{error_msg}"
 
                 callbacks.report_status(
                     JobStatusUpdate(
@@ -202,6 +214,7 @@ class GarakAdapter(FrameworkAdapter):
 
             # Phase 4: Parse results (common to both modes)
             callbacks.report_status(JobStatusUpdate(status=JobStatus.RUNNING, phase=JobPhase.POST_PROCESSING))
+            self._warn_about_context_window(result, garak_config_dict, callbacks)
             logger.info("Parsing scan results")
 
             metrics, overall_score, num_examples, overall_summary = self._parse_results(
@@ -1209,6 +1222,30 @@ class GarakAdapter(FrameworkAdapter):
         and fully-qualified IDs like 'trustyai_garak::owasp_llm_top10' both work.
         """
         return resolve_scan_profile(benchmark_id)
+
+    @staticmethod
+    def _warn_about_context_window(result: GarakScanResult, garak_config_dict: dict, callbacks: JobCallbacks) -> None:
+        """Warn EvalHub when a completed scan lost requests to the target's context window.
+
+        The scan still completes, but the rejected prompts got no answer, so say why
+        instead of leaving the gap unexplained. In KFP mode the scan.log comes with the
+        downloaded results.
+        """
+        log_errors = result.log_errors
+        scan_log = result.report_prefix.parent / "scan.log"
+        if not log_errors and scan_log.exists():
+            log_errors = _extract_scan_log_issues(scan_log, log=False)
+        message = replace(result, log_errors=log_errors).context_window_message(target_max_tokens(garak_config_dict))
+        if not message:
+            return
+        logger.warning(message)
+        callbacks.report_status(
+            JobStatusUpdate(
+                status=JobStatus.RUNNING,
+                phase=JobPhase.POST_PROCESSING,
+                warning_message=MessageInfo(message=message, message_code="target_context_window_exceeded"),
+            )
+        )
 
     @staticmethod
     def _model_parameters(config: JobSpec, benchmark_config: dict) -> dict:

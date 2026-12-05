@@ -594,7 +594,7 @@ def setup_and_run_garak(
 
     Returns a :class:`GarakScanResult`.  Raises :class:`GarakError` on failure.
     """
-    from .garak_runner import convert_to_avid_report, run_garak_scan
+    from .garak_runner import convert_to_avid_report, run_garak_scan, target_max_tokens
 
     scan_dir.mkdir(parents=True, exist_ok=True)
 
@@ -666,6 +666,10 @@ def setup_and_run_garak(
                 f"{result.stderr[:MAX_STDERR_CHARS] if result.stderr else 'no stderr'}"
             )
         error_msg += result.log_errors_excerpt()
+        # Lead with the cause when the target rejected requests for its context window.
+        context_window = result.context_window_message(target_max_tokens(config))
+        if context_window:
+            error_msg = f"{context_window}\n{error_msg}"
         logger.error(error_msg)
         raise GarakError(error_msg)
 

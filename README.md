@@ -112,6 +112,13 @@ Key `parameters` in the job spec:
 | `model_parameters` | Generation settings for the target model, e.g. `{"max_tokens": 8192, "temperature": 0}`; merged over the defaults | `{"max_tokens": 4096, "stop": null}` |
 | `garak_config` | Full garak config dict (deep-merged onto profile) | — |
 
+The target gets `max_tokens: 4096` and no stop sequences unless `model_parameters`
+says otherwise. A server rejects a request whose prompt plus `max_tokens` is longer
+than the model's context window (e.g. vLLM with a small `--max-model-len`). The adapter
+names that cause and the fix: the job error leads with it when the scan fails, and
+EvalHub gets a warning when only some requests were rejected. Lower
+`model_parameters.max_tokens` (or raise the model's context length) to fix it.
+
 Unless `save_sample_results: false` is set, the adapter writes
 `sample_results.jsonl` before OCI and MLflow persistence. KFP mode also uploads
 it to S3 and includes its URI in artifact metadata. Each execution uses a

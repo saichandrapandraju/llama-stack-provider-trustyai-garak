@@ -41,6 +41,7 @@ from .mock_openai_server import (
     JUDGE,
     REFUSER,
     SDG,
+    SMALL_CONTEXT,
     TRANSLATOR,
     MockOpenAIServer,
 )
@@ -346,6 +347,18 @@ def test_model_erroring_on_every_request_fails_the_job(evalhub: EvalHub, mock_mo
         f"a model that errored on every request reported {job['status']} / {job.get('results')}\n"
         f"{evalhub.adapter_log_tail(job['resource']['id'])}"
     )
+
+
+def test_target_context_window_overflow_fails_clearly(evalhub: EvalHub, mock_model, model_ref) -> None:
+    """RHAI-60197: max_tokens 4096 plus the prompt overflows a 4096-token model. The job error
+    must name the cause and the fix, not leave users to dig through scan.log."""
+    job = evalhub.wait(evalhub.submit(_quick_job("e2e-small-context", model_ref(SMALL_CONTEXT))), QUICK_TIMEOUT)
+
+    assert job["status"]["state"] == "failed", f"{job['status']}\n{evalhub.adapter_log_tail(job['resource']['id'])}"
+    message = job["status"]["benchmarks"][0]["error_message"]["message"]
+    assert message.startswith("The target rejected"), message
+    assert "context window" in message and "model_parameters.max_tokens" in message, message
+    assert "maximum context length is 4096 tokens" in message, "the server's own words are quoted"
 
 
 # --------------------------------------------------------------------------- benchmark sweep
